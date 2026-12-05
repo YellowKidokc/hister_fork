@@ -267,6 +267,7 @@ func TestOAuthReturnDestination(t *testing.T) {
 		{"search", "/nogon/?q=needle+label%3Aresearch#results", "/?q=needle+label%3Aresearch#results"},
 		{"rules", "/nogon/rules#aliases", "/rules#aliases"},
 		{"settings", "/nogon/settings#server", "/settings#server"},
+		{"personal settings", "/nogon/preferences?source=bookmark#search", "/preferences?source=bookmark#search"},
 		{"default", "", "/"},
 		{"external", "https://outside.example/", "/"},
 		{"scheme relative", "//outside.example/", "/"},
@@ -425,6 +426,10 @@ func TestOAuthPKCEFlow(t *testing.T) {
 				}
 				if got := profile(); got != http.StatusOK {
 					t.Fatalf("fresh OAuth session profile status = %d, want 200", got)
+				}
+				prefs := testutil.ServeHTTP(t, handler, http.MethodGet, "/nogon/api/preferences", nil, map[string]string{"Cookie": cookie.Name + "=" + cookie.Value})
+				if readPreferenceResponse(t, prefs).UserID != user.ID {
+					t.Fatal("fresh OAuth session loaded preferences for the wrong account")
 				}
 				if attempt == 0 {
 					if err := model.UpdatePassword(user.Username, "resetpassword123"); err != nil {

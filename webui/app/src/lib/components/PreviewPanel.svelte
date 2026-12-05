@@ -10,13 +10,11 @@
   import { parseIssuePreview, type IssuePreviewData } from '#lib/issue-preview.js';
   import DocumentVisits from './DocumentVisits.svelte';
   import PreviewLoadError from './PreviewLoadError.svelte';
+  import PreferenceStatus from './PreferenceStatus.svelte';
   import { apiFetch } from '#lib/api.js';
   import { resolve } from '$app/paths';
-  import {
-    buildPreviewUrl,
-    getStoredPreviewDetailsOpen,
-    setStoredPreviewDetailsOpen,
-  } from '#lib/preview.svelte.js';
+  import { getPreferences } from '#lib/preferences.svelte.js';
+  import { buildPreviewUrl } from '#lib/preview.svelte.js';
   import { formatTimestamp, formatMetaDate } from '#lib/search.js';
   import type {
     DocumentPreviewResponse,
@@ -41,7 +39,7 @@
     Info,
     Video,
   } from '@lucide/svelte';
-  import { onMount, untrack } from 'svelte';
+  import { untrack } from 'svelte';
 
   interface Props {
     url: string;
@@ -96,7 +94,10 @@
   let extractorsLoading = $state(false);
 
   let showEmbeddedVideos = $state(false);
-  let showDocumentDetails = $state(false);
+  const preferences = getPreferences();
+  const detailsSaveId = $props.id();
+  const expandDetails = preferences.observeValue('expandDocumentDetails');
+  const showDocumentDetails = $derived(expandDetails() === true);
   const previewMetadataEntries = $derived(
     [
       { label: 'Author', value: meta?.author },
@@ -106,13 +107,14 @@
     ].filter((entry) => entry.value),
   );
   const hasDocumentDetails = $derived(
-    !!documentDetails ||
-      added !== null ||
-      updated !== null ||
-      searchScore !== undefined ||
-      previewMetadataEntries.length > 0 ||
-      versionCount > 0 ||
-      !!meta?.videos?.length,
+    preferences.read('expandDocumentDetails').available &&
+      (!!documentDetails ||
+        added !== null ||
+        updated !== null ||
+        searchScore !== undefined ||
+        previewMetadataEntries.length > 0 ||
+        versionCount > 0 ||
+        !!meta?.videos?.length),
   );
 
   type DetailEntry = { field: string; value: unknown };
@@ -133,15 +135,6 @@
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([key, value]) => ({ field: `metadata.${key}`, value })),
   );
-
-  onMount(() => {
-    showDocumentDetails = getStoredPreviewDetailsOpen();
-  });
-
-  function toggleDocumentDetails() {
-    showDocumentDetails = !showDocumentDetails;
-    setStoredPreviewDetailsOpen(showDocumentDetails);
-  }
 
   function formatTechnicalValue(value: unknown): string {
     if (typeof value === 'string') return value === '' ? '""' : value;
@@ -376,9 +369,9 @@
                 </Button>
               {/snippet}
             </Tooltip.Trigger>
-            <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}
-              >{fullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}</Tooltip.Content
-            >
+            <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}>
+              {fullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+            </Tooltip.Content>
           </Tooltip.Root>
         {/if}
         <Tooltip.Root>
@@ -395,9 +388,9 @@
               </Button>
             {/snippet}
           </Tooltip.Trigger>
-          <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}
-            >Close preview</Tooltip.Content
-          >
+          <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}>
+            Close preview
+          </Tooltip.Content>
         </Tooltip.Root>
       </Tooltip.Provider>
     </div>
@@ -432,9 +425,9 @@
                     </Button>
                   {/snippet}
                 </Tooltip.Trigger>
-                <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}
-                  >Download file</Tooltip.Content
-                >
+                <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}>
+                  Download file
+                </Tooltip.Content>
               </Tooltip.Root>
             {/if}
             <DropdownMenu.Root
@@ -460,9 +453,9 @@
                     </DropdownMenu.Trigger>
                   {/snippet}
                 </Tooltip.Trigger>
-                <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}
-                  >Change extractor</Tooltip.Content
-                >
+                <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}>
+                  Change extractor
+                </Tooltip.Content>
               </Tooltip.Root>
               <DropdownMenu.Content
                 class="border-brutal-border bg-card-surface w-44 rounded-none border-[3px] p-3 shadow-[4px_4px_0_var(--brutal-shadow)]"
@@ -509,13 +502,15 @@
                   </Button>
                 {/snippet}
               </Tooltip.Trigger>
-              <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}
-                >Open direct preview</Tooltip.Content
-              >
+              <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}>
+                Open direct preview
+              </Tooltip.Content>
             </Tooltip.Root>
             {#if hasDocumentDetails}
               <Tooltip.Root>
-                <Tooltip.Trigger onclick={toggleDocumentDetails}>
+                <Tooltip.Trigger
+                  onclick={() => preferences.set('expandDocumentDetails', !showDocumentDetails)}
+                >
                   {#snippet child({ props })}
                     <Button
                       {...props}
@@ -528,17 +523,19 @@
                         ? 'Hide document details'
                         : 'Show document details'}
                       aria-expanded={showDocumentDetails}
+                      aria-describedby={preferences.read('expandDocumentDetails').saveStatus
+                        ? detailsSaveId
+                        : props['aria-describedby']}
                       aria-controls="preview-document-details"
+                      disabled={!preferences.canEdit('expandDocumentDetails')}
                     >
                       <Info class="size-4" />
                     </Button>
                   {/snippet}
                 </Tooltip.Trigger>
-                <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}
-                  >{showDocumentDetails
-                    ? 'Hide document details'
-                    : 'Show document details'}</Tooltip.Content
-                >
+                <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}>
+                  {showDocumentDetails ? 'Hide document details' : 'Show document details'}
+                </Tooltip.Content>
               </Tooltip.Root>
             {/if}
             {#if onfullscreentoggle}
@@ -560,9 +557,9 @@
                     </Button>
                   {/snippet}
                 </Tooltip.Trigger>
-                <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}
-                  >{fullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}</Tooltip.Content
-                >
+                <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}>
+                  {fullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                </Tooltip.Content>
               </Tooltip.Root>
             {/if}
             <Tooltip.Root>
@@ -579,9 +576,9 @@
                   </Button>
                 {/snippet}
               </Tooltip.Trigger>
-              <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}
-                >Close preview</Tooltip.Content
-              >
+              <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}>
+                Close preview
+              </Tooltip.Content>
             </Tooltip.Root>
           </Tooltip.Provider>
         </div>
@@ -589,12 +586,13 @@
           {#if url.startsWith('remote-file://')}
             {title}
           {:else}
-            <a href={url} target="_blank" rel="noopener noreferrer" class="hover:underline"
-              >{title}</a
-            >
+            <a href={url} target="_blank" rel="noopener noreferrer" class="hover:underline">
+              {title}
+            </a>
           {/if}
         </h2>
       </div>
+      <PreferenceStatus preferenceKey="expandDocumentDetails" id={detailsSaveId} />
       {#if showDocumentDetails && hasDocumentDetails}
         <div
           id="preview-document-details"

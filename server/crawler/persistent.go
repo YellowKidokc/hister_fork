@@ -12,6 +12,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/asciimoo/nogon/config"
+	"github.com/asciimoo/nogon/logging"
 	"github.com/asciimoo/nogon/server/document"
 	"github.com/asciimoo/nogon/server/model"
 )
@@ -31,16 +32,7 @@ type PersistentCrawler struct {
 // Pass a non-nil RobotsCache to enforce robots.txt rules; pass nil to disable.
 func NewPersistent(cfg *config.CrawlerConfig, jobID string, robots *RobotsCache, opts ...Option) (*PersistentCrawler, error) {
 	o := applyOptions(opts...)
-	var f fetcher
-	var err error
-	switch cfg.Backend {
-	case "chromedp":
-		f, err = newChromedpFetcher(cfg)
-	case "bidi":
-		f, err = newBidiFetcher(cfg)
-	default:
-		f, err = newHTTPFetcher(cfg)
-	}
+	f, err := newFetcher(*cfg)
 	if err != nil {
 		return nil, fmt.Errorf("%s backend: %w", crawlerBackendName(cfg), err)
 	}
@@ -163,7 +155,7 @@ func (c *PersistentCrawler) persistentBFS(ctx context.Context, startURL string, 
 				}
 				return model.UpdateCrawlJobStatus(c.jobID, model.CrawlJobInterrupted)
 			}
-			log.Warn().Err(fetchErr).Str("url", cur.URL).Msg("crawler: failed to fetch page")
+			log.Warn().Err(fetchErr).Str("url", logging.URL(cur.URL)).Msg("crawler: failed to fetch page")
 			if err := model.UpdateCrawlURLStatus(cur.ID, model.CrawlURLFailed, fetchErr.Error()); err != nil {
 				return fmt.Errorf("failed to mark URL failed: %w", err)
 			}

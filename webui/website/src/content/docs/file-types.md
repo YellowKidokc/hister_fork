@@ -28,11 +28,11 @@ PDF previews preserve extracted line breaks, indentation, and paragraph spacing.
 
 DOCX previews preserve paragraphs, standard headings, and directly applied bold, italic, and underline formatting. Images, tables, list numbering, and original page layouts are not reproduced. Older DOCX files gain paragraph spacing immediately; import them again to recover formatting, or use `nogon reindex` for watched local files.
 
-Plain text previews preserve line breaks, blank lines, and indentation. Long lines wrap to fit the preview panel.
+Plain text previews preserve line breaks, blank lines, and indentation. By default, long lines wrap to fit the preview panel.
 
-Code language overrides are remembered per document in your browser. Preview preferences
-are also stored in the browser. Large files and very long lines use plain text without
-highlighting or line numbers. Copying preserves the original whitespace and excludes line numbers.
+Change **Highlight code**, **Wrap lines**, or **Show line numbers** in a code preview or under **Previews** in **My preferences**. Guests save these choices in their browser. If you sign in to a personal account, the choices follow you across browsers. The code language you select stays in this browser for that document.
+
+Large files and very long lines open as plain text and still support line wrapping. Highlighting and line numbers resume on smaller files according to your preferences. **Copy code** always preserves the original whitespace and excludes the displayed line numbers.
 
 Watched HTML files use the same extractor chain as browser submissions, including Readability and structured metadata extraction, before language detection. Their original HTML is kept for previews, and their file identity is preserved even when the page contains a canonical URL. Run `nogon reindex` after upgrading to extract text and correct language detection for previously indexed local HTML files. Existing remote HTML snapshots must be imported again from the source files.
 
@@ -40,25 +40,30 @@ The same handlers process snapshots created with `nogon import file`. These impo
 
 ## External PDF Parser
 
-Nogon uses its built in PDF reader by default. To replace it with a local command, install Poppler so `pdftotext` is available, then add this to your configuration:
+Nogon uses its built in PDF reader by default. To make Poppler available in Instance settings, install `pdftotext` and add a named parser to your main configuration.
 
 ```yaml
 indexer:
   pdf_parser:
-    command: pdftotext
-    args: ['-enc', 'UTF-8', '-', '-']
-    timeout: 30
+    profiles:
+      poppler:
+        command: pdftotext
+        args: ['-enc', 'UTF-8', '-', '-']
 ```
 
-In this example, `-enc UTF-8` selects the text encoding. The first `-` reads the PDF from standard input, and the second writes the extracted text to standard output.
+After editing the active file, select **Refresh settings**, then **Reload configuration**, or run `nogon reload`. If this is a new configuration file, restart Nogon with `--config FILENAME`.
+
+Open **Instance settings → Indexer → PDF extraction**. Choose **poppler**, set the timeout if needed, and select **Save and apply**. Choose **Built in** to switch back. You can add more named parsers under `profiles`. Switch away from a selected profile before removing it.
+
+An existing `pdf_parser.command` and its `args` appear as **Configured command** and stay selected until you choose another reader. To set the selection in the main file, use `pdf_parser.selected` with a profile name, `builtin`, or `configured` for the existing command. Setting the selection or timeout in the main file locks that field in Instance settings.
 
 The command must read PDF bytes from standard input and write plain UTF 8 text to standard output. It runs directly, with each `args` entry passed literally. Use an executable wrapper script for parsers that need a filename or produce a different output format.
 
-Install the command where parsing runs: on the server for browser uploads and watched directories, and on the client for `nogon import file`, including `--watch`. For a container deployment, the command must be installed inside that container. Run `nogon reload` or restart the server after changing its configuration. Restart a running `nogon import file --watch` command to apply client configuration changes.
+Install the command on the server for browser uploads and watched directories. For a container deployment, install it inside the container. A remote `nogon import file` uses the parser installed and selected on the client. Restart a running `nogon import file --watch` command to apply client configuration changes.
 
 `timeout` is a positive number of seconds and defaults to 30. Failed commands, empty text, invalid UTF 8, and output larger than 32 MiB reject the PDF. Nogon does not retry with its built in reader. Standard error is discarded because it can contain document text.
 
-Leave `command` empty and `args` empty to restore the built in reader. Previously stored PDFs need to be imported or submitted again; use `nogon reindex` for watched local PDFs.
+To extract text from previously stored PDFs with a different parser, import or submit them again. For watched local PDFs, use `nogon reindex`.
 
 ## Directory Filters
 

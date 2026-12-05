@@ -35,7 +35,7 @@ description: 'Explore every configuration section, option, default value, enviro
       type: 'string',
       defaultValue: 'automatic',
       scopes: ['server'],
-      description: 'Default web UI color scheme. Supported values are automatic, dark, and light. Visitors can override this default from the appearance menu.',
+      description: 'Default web UI color scheme. Supported values are automatic, dark, and light. Choose a personal theme in My preferences or under Appearance in the navigation menu.',
     },
     {
       name: 'snippet_length',
@@ -94,6 +94,13 @@ description: 'Explore every configuration section, option, default value, enviro
       description: 'Path to a log file. Nogon creates or appends to this file instead of writing logs to standard error.',
     },
     {
+      name: 'log_full_urls',
+      type: 'bool',
+      defaultValue: 'false',
+      scopes: ['server'],
+      description: 'Logs full URLs including query strings and fragments. By default, query strings and fragments are stripped from logged URLs; enabling this can disclose session tokens, OAuth codes and states, API keys, and previewed document URLs in logs.',
+    },
+    {
       name: 'debug_sql',
       type: 'bool',
       defaultValue: 'false',
@@ -105,14 +112,14 @@ description: 'Explore every configuration section, option, default value, enviro
       type: 'bool',
       defaultValue: 'false',
       scopes: ['server'],
-      description: 'Opens search results in a new browser tab instead of the current tab.',
+      description: 'Sets the default for opening Search and History results in a new tab. Each person can change it in My preferences or the search Actions menu.',
     },
     {
       name: 'show_suggestions',
       type: 'bool',
       defaultValue: 'false',
       scopes: ['server'],
-      description: 'Shows the suggestion area in the results view by default. Change Show suggestions in the results page Actions menu to override this setting. Your choice is saved in the current browser.',
+      description: 'Sets the default for Show suggestions. Each person can change it in My preferences or the search Actions menu.',
     },
     {
       name: 'redirect_on_no_results',
@@ -266,6 +273,18 @@ description: 'Explore every configuration section, option, default value, enviro
       type: 'int',
       defaultValue: '1',
       description: 'Maximum file size in megabytes to index. Larger files are skipped.',
+    },
+    {
+      name: 'pdf_parser.selected',
+      type: 'string',
+      defaultValue: '(configured command if present, otherwise builtin)',
+      description: 'Reader for future PDFs. Choose builtin, configured for the existing command, or a profile name. Editable in Instance settings.',
+    },
+    {
+      name: 'pdf_parser.profiles',
+      type: 'map',
+      defaultValue: '(none)',
+      description: 'Named external PDF parsers offered in Instance settings. Start each name with a lowercase letter or digit. Names can also contain underscores and hyphens. The names builtin and configured are reserved.',
     },
     {
       name: 'pdf_parser.command',
@@ -624,7 +643,7 @@ description: 'Explore every configuration section, option, default value, enviro
       name: 'semantic_weight',
       type: 'float',
       defaultValue: '0.4',
-      description: 'Weight applied to semantic scores when merging them with keyword scores. Zero uses keyword results only, while one uses semantic results only.',
+      description: 'Default weight of semantic scores when ranking results. Zero ranks by keyword score. One ranks by semantic similarity.',
     },
   ];
 
@@ -662,7 +681,7 @@ description: 'Explore every configuration section, option, default value, enviro
   ];
 </script>
 
-Use **Settings** in the web interface to configure Nogon, or manage selected settings in a YAML
+Use **Instance settings** in the web interface to configure Nogon, or manage selected settings in a YAML
 file. A main configuration file is optional. Nogon selects a primary config path using this precedence:
 
 1. The path supplied with `--config`.
@@ -729,7 +748,7 @@ For each setting, the highest priority source wins:
 4. Saved web selections in `<app.directory>/config.web.yml`.
 5. Built in defaults for the installed version.
 
-Settings shows each value's source. Main file, environment, and startup flag values are locked,
+The instance editor shows each value's source. Main file, environment, and startup flag values are locked,
 including explicit `false`, zero, empty values, and values equal to a default. Commented examples
 do not lock settings. Removing an overriding value exposes any saved web selection underneath it.
 
@@ -802,15 +821,68 @@ nogon listen --config /path/to/my/config.yml
 
 ## Settings in the Web Interface
 
-Open **Settings** from the navigation menu, edit fields in any category, then select **Save and apply**
-for the complete draft. **Discard changes** abandons unsaved edits. Validation errors appear beside
-fields and keep the draft available to correct.
+### My preferences
+
+Open **My preferences** from the navigation menu, even before your first search. The top of the page tells you where your edits are saved. Visitors and people using a shared token save choices in their browser. If browser storage is unavailable, changes last until you reload or close the tab. Signing in to a personal account loads that account’s preferences and saves new edits across browsers. Signing out brings back the browser’s own choices.
+
+Each control shows its **Instance default**. Changing a preference saves a personal choice, even if the value matches today’s default. Choose **Use default** beside it, or **Use instance default** in the theme list, to follow future changes to the default.
+
+#### Where else you can change a preference
+
+- **Search results → Actions** has the same search controls as **My preferences → Search**. Turn off **Show suggestions** in either place and the other reflects it. You can also choose how result links open, whether snippets start expanded, and how semantic search matches and ranks results when available. Expanding one snippet affects just that result.
+- **Appearance** in the navigation menu shares the **Theme** choice. Choose **Use device theme** to follow your operating system, or **Light** or **Dark** for a fixed theme.
+- **Search and History** both honor **Open results in a new tab** for result titles and the open result shortcut. To open just one in a new tab, Ctrl click its title, Cmd click on macOS, or use the configured **Open result in a new tab** shortcut.
+- **Previews** lets you choose separately whether Search and History open a desktop side panel. Closing a panel saves that choice. Choosing **Preview** on a result opens it for the current visit, in fullscreen on small screens. The document details button shares **Expand document details**. Code previews share **Highlight code**, **Wrap lines**, and **Show line numbers**. Panel width and the code language selected for an individual document stay in that browser.
+- **History** shares **Show only opened results** with **My preferences → History and actions**. The list, timeline counts, and RSS feed follow the filter. **Remove from history** forgets the opened entry for that search. **Delete from index** deletes the selected document. History and Search share the same confirmation choice. Select **Don't ask again** to skip future single result prompts. Turn **Ask before deleting a single result** back on in **History and actions** to restore the prompt. Bulk deletions and deletions from skip rules still ask for confirmation.
+
+#### Copy or transfer preferences
+
+Open **Transfer preferences** at the bottom of **My preferences** to copy, export, or import choices.
+
+When you sign in and this browser has choices you can copy to your account, a **Copy preferences from this browser** shortcut appears at the top of the page. Follow it to the copy button, then review the choices. Select any account choices you want to replace and choose **Apply selected preferences**. The browser keeps its original choices. Older versions could automatically save semantic search settings, the History filter and preview panel states. Choices that may have been saved this way start unchecked.
+
+Use a file to take your choices to another browser, account, or Nogon installation.
+
+1. Choose **Export preferences** to download `nogon-preferences.json`. The file contains only your explicit choices. Account export becomes available when pending edits are saved. If **Older browser choices for export** appears, select any you want to include before downloading.
+2. At the destination, open **Transfer preferences**, choose **Import preferences**, and select the file. Check the destination shown in the preview. New choices start selected. Select any existing choices you want to replace, then choose **Apply selected preferences**. Omitted settings keep their current behavior.
+
+If the file lists a setting twice, Nogon names it before opening the preview. Keep the entry you want and import the file again.
+
+If browser storage fills up during import, the preview lists which choices apply only to this tab. Free up space and choose **Retry saving** to keep those choices after reload.
+
+Account preferences refresh when you return to a tab. Edits to different preferences merge automatically. If two tabs change the same preference, choose **Keep my choice** or **Use saved choice**. If a save is interrupted, **Retry save** checks what Nogon already saved before sending any remaining changes.
+
+If the server rejects a preference, the reason appears beside it. Choose a different value or select **Discard change** to restore the saved choice. You can keep editing other preferences.
+
+### Instance settings
+
+To configure the instance, open **Instance settings**, edit fields in any category, then select **Save and apply**
+for the complete draft. Select the unsaved change count to compare current and proposed values
+across categories and see whether saving may interrupt service. Select a field name in the list
+to return to its control. **Discard changes** abandons unsaved edits. Validation errors appear
+beside fields and keep the draft available to correct.
+
+Use **Find a setting** to search names, descriptions, and configuration keys across all categories.
+Select a match to jump to its control. If a setting is hidden, the results link to the settings
+that enable it. Your unsaved edits stay in place.
+
+Search for `theme` or `color scheme` to find **Default theme**. People inherit this theme until
+they choose their own in **My preferences → Appearance**.
 
 Web configuration requires administrator access in multi user instances. Token protected instances
 require signing in; instances without authentication need no login. Public search access does not
-grant anonymous visitors access to Settings on an authenticated instance.
+grant anonymous visitors access to Instance settings on an authenticated instance.
 
-Saving briefly interrupts service. Changes made to configuration files require a
+Under **App → Access**, **Allow search without signing in** appears when you set an access
+token or enable user accounts. You can change both in one save. With anonymous search enabled,
+visitors can search shared documents and open their previews and files. Without authentication,
+anyone who can reach the instance can also add or change documents.
+
+Searches continue when you save the title, subtitle, default theme, web shortcuts, search engine
+URL, search redirects, suggestions, or how result links open. The same applies to extractor
+option visibility, version visibility, the upload size limit, and crawler defaults.
+If a draft also changes a setting that requires a reload, saving can briefly interrupt service.
+Changes made to configuration files require a
 [reload](#reloading-a-running-server). Invalid or unreadable files block saving.
 If another save or a file change causes a conflict, refresh settings and resolve conflicting fields
 before saving again. If a save or reload response is lost, read the active values before retrying.
@@ -865,9 +937,12 @@ Delete those documents separately if their previous visibility is no longer appr
 
 **Delete from index when removed** removes indexed documents when watched files are deleted
 or renamed. It never deletes files from disk. An authoritative directory or language list locks the
-whole collection. PDF parser controls remain managed in the main configuration.
+whole collection.
 
-Editing an extractor option does not enable the extractor.
+Under **Indexer → PDF extraction**, choose the built in reader or an external parser and its
+timeout. The operator defines the available commands in the main configuration.
+See [File Types](file-types#external-pdf-parser) for a Poppler example.
+
 Executable paths, arbitrary arguments, and options without supported controls remain file managed.
 Changes apply to future extraction; fetch documents again to update previously extracted content.
 
@@ -905,14 +980,14 @@ review. Enabling SQL debugging or profiling, changing the embedding destination,
 replacing sensitive content patterns requires this review but no later access confirmation.
 
 Connection and authentication changes, including the listen address and disabling user handling,
-apply temporarily. Open Settings at the displayed destination, sign in again if requested, and
+apply temporarily. Open Instance settings at the displayed destination, sign in again if requested, and
 confirm working access within two minutes to save the complete draft. Changed OAuth settings
 require a new login through that provider. Credentials are not forwarded to a changed destination.
 Only one OAuth provider can change at a time; providers that manage administrator roles remain
 file managed.
 
 Access changes that leave user handling enabled require an existing usable administrator, including
-an independent local recovery administrator when OIDC manages roles. Settings does not create the
+an independent local recovery administrator when OIDC manages roles. The instance editor does not create the
 first administrator; see [User Handling](/docs/user-handling#activation).
 
 Canceling after activation restores the previous configuration. Timeout or restart also restores
@@ -921,14 +996,14 @@ fails, wait for rollback and reconnect at the original address with the previous
 Other saves and reloads are unavailable while confirmation is pending.
 
 When disabling authentication, keep the originating page open. Its private confirmation code is
-needed to confirm or restore settings. For a changed destination, copy the code into that Settings
-page yourself. It cannot be recovered after closing or reloading the originating page. If the code
+needed to confirm or restore settings. If the destination changes, open **Instance settings**
+at the new destination and paste the code there. It cannot be recovered after closing or reloading the originating page. If the code
 or activation response is lost, wait for rollback. Restoring settings does not undo indexing or
 other work already performed while the temporary settings were active.
 
 ## Recovering Saved Settings
 
-If Settings is unavailable or Nogon cannot load its configuration:
+If Instance settings is unavailable or Nogon cannot load its configuration:
 
 1. Stop Nogon and locate `config.web.yml` in the instance's data directory. Use the same main
    configuration, environment, and startup flags as the service.
@@ -1098,6 +1173,10 @@ Semantic search is **opt-in** and disabled by default. It requires an OpenAI-com
 
 <ConfigReference items={semanticRetrievalOptions} scopes={['server']} />
 
+When your instance provides semantic search, turn on **Use semantic search** in **My preferences**, the search **Actions** menu, or beside the search box. All three controls share your choice. It starts off.
+
+Both sliders show the value in use. Raise **Similarity threshold** to require a closer match and rerun the current search. Adjust **Semantic weight** to reorder the results already on screen. Changes save when you finish the adjustment. Choose **Use default** beside a slider to follow the instance value again.
+
 ### Processing
 
 <ConfigReference items={semanticProcessingOptions} scopes={['server']} />
@@ -1165,7 +1244,7 @@ When multiple filters are specified, they are applied in order: excludes first, 
 
 ## Local Directory Indexing
 
-The `indexer.directories` option lets you index local files so they appear alongside your browser history in search results. You do not need to run `nogon import file` for configured directories that the server can access. After editing the configuration file, reload or restart the Nogon server. Changes saved in Settings apply immediately. Nogon scans the directories, then a file watcher monitors them so new and modified files are indexed automatically.
+The `indexer.directories` option lets you index local files so they appear alongside your browser history in search results. You do not need to run `nogon import file` for configured directories that the server can access. After editing the configuration file, reload or restart the Nogon server. Changes saved in Instance settings apply immediately. Nogon scans the directories, then a file watcher monitors them so new and modified files are indexed automatically.
 
 ```yaml
 indexer:
@@ -1305,10 +1384,14 @@ Public mode exposes search, suggestions, document reads, previews, file serving,
 
 Only index content that is meant to be public. Local files, previews, and MCP search can expose indexed document content to anonymous visitors.
 
-For command-line usage with `curl` or similar tools, include the header in your requests:
+To add a document with curl, set `TOKEN` to your access token and send it in the
+`Authorization` header. Curl can make this request without cookies, an `Origin`
+header, or a CSRF token. Nogon also accepts `X-Access-Token`.
 
 ```bash
-curl -H "X-Access-Token: your-secret-token-here" http://localhost:4433/api/config
+curl -H "Authorization: Bearer $TOKEN" \
+  --json '{"url":"https://example.org","title":"Example","text":"An example document."}' \
+  http://localhost:4433/api/add
 ```
 
 **Security note**: API clients transmit the access token in plain text with each request, and the web UI transmits it during login. When exposing Nogon over the network, always use HTTPS through a reverse proxy to encrypt credentials and sessions in transit. The token provides basic access control but does not replace proper authentication systems for multiple user scenarios.
@@ -1516,7 +1599,7 @@ app:
 
 The default is 300 characters. The value must be a positive integer. Highlighting and ellipses do not count toward this limit. Short documents and semantic chunks can return less text. Larger values increase the amount of data returned by each search.
 
-The web app shows up to three lines of each snippet. Select **Show more** to expand a clipped snippet or **Show less** to collapse it. To expand snippets by default, enable **Always expand snippets** in **Actions**. This preference is remembered in your browser.
+The web app shows up to three lines of each snippet by default. To start with snippets expanded, turn on **Always expand snippets** in the search **Actions** menu or in **My preferences**. Changing this preference updates all current results. Use **Show more** or **Show less** to change a single result.
 
 You can also set `NOGON__APP__SNIPPET_LENGTH=800`. Web changes apply immediately; reload or restart
 after editing the file, and restart after changing the service's environment. Existing documents
@@ -1536,6 +1619,8 @@ indexer:
 
 Use `languages` to limit detection to at least two distinct supported languages, `language_detection_accuracy: high` to improve detection of short text, or `keep_stopwords: true` to keep common words searchable. Regional codes and aliases count as the same language.
 
+In **Instance settings → Indexer**, turn on **Detect languages** to edit the language list and detection accuracy. Turning detection off keeps both saved choices for the next time you enable it.
+
 Setting `detect_languages: false` turns off automatic detection for newly processed documents. Existing documents remain searchable, and manual language pins are preserved. These settings also apply to service imports run from the command line.
 
 Restart after changing the server configuration. Reindex to apply the new settings to existing documents. Until then, those documents remain searchable with their previous settings.
@@ -1545,7 +1630,7 @@ See [Language Settings and Detection](/docs/language-detection) for supported co
 ## `hotkeys.web` Section
 
 Defines keyboard shortcuts for the search page. Configure key combinations and actions in
-**Settings → Hotkeys**. Changes take effect when
+**Instance settings → Hotkeys**. Changes take effect when
 you return to search. Reload other open search tabs to pick them up. Some combinations are reserved
 by your browser or operating system.
 
@@ -1669,7 +1754,7 @@ so Nogon never continues while silently ignoring the proxy.
 
 ### Crawler Backend Options
 
-The `backend_options` map passes configuration to the selected backend. Each backend validates its own options and rejects unknown keys.
+Switching backends preserves saved `backend_options`. Each backend uses the options it supports.
 
 **`http` backend**: no backend specific options supported.
 

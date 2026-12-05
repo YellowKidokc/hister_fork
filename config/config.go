@@ -72,6 +72,7 @@ type App struct {
 	LogLevel               string `yaml:"log_level" mapstructure:"log_level"`
 	LogFile                string `yaml:"log_file" mapstructure:"log_file"`
 	LogFormat              string `yaml:"log_format" mapstructure:"log_format"`
+	LogFullURLs            bool   `yaml:"log_full_urls" mapstructure:"log_full_urls"`
 	DebugSQL               bool   `yaml:"debug_sql" mapstructure:"debug_sql"`
 	OpenResultsOnNewTab    bool   `yaml:"open_results_on_new_tab" mapstructure:"open_results_on_new_tab"`
 	ShowSuggestions        bool   `yaml:"show_suggestions" mapstructure:"show_suggestions"`
@@ -209,28 +210,86 @@ type Indexer struct {
 	PDFParser                 PDFParser    `yaml:"pdf_parser" mapstructure:"pdf_parser"`
 }
 
-// PDFParser selects an optional command that reads PDF bytes from stdin and
-// writes plain UTF-8 text to stdout. An empty Command uses the built-in reader.
+// PDFParser selects a reader for PDF text extraction. Without a selection,
+// existing installations keep using Command and Args.
 type PDFParser struct {
+	Command  string                      `yaml:"command" mapstructure:"command"`
+	Args     []string                    `yaml:"args" mapstructure:"args"`
+	Timeout  int                         `yaml:"timeout" mapstructure:"timeout"`
+	Selected string                      `yaml:"selected" mapstructure:"selected"`
+	Profiles map[string]PDFParserCommand `yaml:"profiles" mapstructure:"profiles"`
+}
+
+// PDFParserCommand is an operator supplied executable and its literal arguments.
+type PDFParserCommand struct {
 	Command string   `yaml:"command" mapstructure:"command"`
 	Args    []string `yaml:"args" mapstructure:"args"`
-	Timeout int      `yaml:"timeout" mapstructure:"timeout"`
+}
+
+func (p PDFParser) defaultSelection() string {
+	if p.Command != "" {
+		return "configured"
+	}
+	return "builtin"
+}
+
+func (p PDFParser) selectedName() string {
+	if p.Selected != "" {
+		return p.Selected
+	}
+	return p.defaultSelection()
 }
 
 func (p PDFParser) Validate() error {
-	if (p.Command != "" && strings.TrimSpace(p.Command) == "") || strings.ContainsRune(p.Command, '\x00') {
-		return errors.New("indexer.pdf_parser.command must name an executable")
+	_, err := p.ResolveCommand()
+	return err
+}
+
+var pdfParserProfileName = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]*$`)
+
+// ResolveCommand validates the settings and returns the selected command.
+// An empty command selects the built in reader.
+func (p PDFParser) ResolveCommand() (PDFParserCommand, error) {
+	if p.Timeout < 1 || int64(p.Timeout) > int64(math.MaxInt64/time.Second) {
+		return PDFParserCommand{}, errors.New("indexer.pdf_parser.timeout must be a positive number of seconds within the supported duration range")
 	}
-	if p.Command == "" && len(p.Args) != 0 {
-		return errors.New("indexer.pdf_parser.args requires a command")
+	configured := PDFParserCommand{Command: p.Command, Args: p.Args}
+	if p.Command != "" || len(p.Args) != 0 {
+		if err := configured.validate(); err != nil {
+			return PDFParserCommand{}, fmt.Errorf("indexer.pdf_parser: %w", err)
+		}
+	}
+	for name, profile := range p.Profiles {
+		if name == "builtin" || name == "configured" || !pdfParserProfileName.MatchString(name) {
+			return PDFParserCommand{}, errors.New("indexer.pdf_parser.profiles: use a lowercase letter or digit first, followed by letters, digits, underscores or hyphens. The names builtin and configured are reserved")
+		}
+		if err := profile.validate(); err != nil {
+			return PDFParserCommand{}, fmt.Errorf("indexer.pdf_parser.profiles: %w", err)
+		}
+	}
+	switch p.selectedName() {
+	case "builtin":
+		return PDFParserCommand{}, nil
+	case "configured":
+		if p.Command != "" {
+			return configured, nil
+		}
+	default:
+		if profile, ok := p.Profiles[p.Selected]; ok {
+			return profile, nil
+		}
+	}
+	return PDFParserCommand{}, FieldError{Path: "indexer.pdf_parser.selected", Code: "invalid_value", Message: "Choose the built in reader or a configured PDF parser."}
+}
+
+func (p PDFParserCommand) validate() error {
+	if strings.TrimSpace(p.Command) == "" || strings.ContainsRune(p.Command, '\x00') {
+		return errors.New("command must name an executable")
 	}
 	for _, arg := range p.Args {
 		if strings.ContainsRune(arg, '\x00') {
-			return errors.New("indexer.pdf_parser.args cannot contain NUL bytes")
+			return errors.New("arguments cannot contain NUL bytes")
 		}
-	}
-	if p.Timeout < 1 || int64(p.Timeout) > int64(math.MaxInt64/time.Second) {
-		return errors.New("indexer.pdf_parser.timeout must be a positive number of seconds within the supported duration range")
 	}
 	return nil
 }
@@ -341,6 +400,21 @@ type CrawlerConfig struct {
 	NoRobots       bool              `yaml:"no_robots"       mapstructure:"no_robots"`
 }
 
+var crawlerOptionBackends = map[string][]string{
+	"capture_delay": {"chromedp", "bidi"},
+	"exec_path":     {"chromedp"},
+	"host":          {"bidi"},
+	"port":          {"bidi"},
+	"socket":        {"bidi"},
+}
+
+// InactiveBackendOption reports whether a recognized option belongs to another
+// backend. Unknown keys still reach the backend's normal validation.
+func (c *CrawlerConfig) InactiveBackendOption(name string) bool {
+	backends, known := crawlerOptionBackends[name]
+	return known && !slices.Contains(backends, c.Backend)
+}
+
 // ValidateFields checks crawler settings without opening a connection or browser.
 func (c *CrawlerConfig) ValidateFields() []FieldError {
 	var fields []FieldError
@@ -360,13 +434,6 @@ func (c *CrawlerConfig) ValidateFields() []FieldError {
 		}
 	}
 	for name, value := range c.BackendOptions {
-		allowed := (name == "capture_delay" && (c.Backend == "chromedp" || c.Backend == "bidi")) ||
-			((name == "host" || name == "port" || name == "socket") && c.Backend == "bidi") ||
-			(name == "exec_path" && c.Backend == "chromedp")
-		if !allowed {
-			reject("backend_options", "An option is unsupported by the selected backend.")
-			continue
-		}
 		switch name {
 		case "capture_delay":
 			// Main files retain duration string support used by the crawler.
@@ -398,6 +465,8 @@ func (c *CrawlerConfig) ValidateFields() []FieldError {
 			if _, ok := value.(string); !ok {
 				reject("backend_options", "The file managed executable path must be a string.")
 			}
+		default:
+			reject("backend_options", "Unknown crawler backend option.")
 		}
 	}
 	if !validHeaderValue(c.UserAgent) {
@@ -733,10 +802,6 @@ func (c *Config) resolveDataDirectory() error {
 	}
 	var selected, legacy string
 	var seen []os.FileInfo
-	var database string
-	if !strings.Contains(c.Server.Database, "=") && !filepath.IsAbs(c.Server.Database) {
-		database, _, _ = strings.Cut(filepath.Clean(c.Server.Database), string(filepath.Separator))
-	}
 	for _, name := range paths {
 		info, err := os.Stat(name)
 		if errors.Is(err, os.ErrNotExist) {
@@ -749,21 +814,13 @@ func (c *Config) resolveDataDirectory() error {
 			continue
 		}
 		seen = append(seen, info)
-		entries, err := os.ReadDir(name)
+		populated, err := c.HasStoredData(name)
 		if err != nil {
 			return fmt.Errorf("inspect data directory %q: %w; set app.directory explicitly", name, err)
 		}
 		if legacy == "" && filepath.Base(name) == "hister" {
 			legacy = name
 		}
-		populated := slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
-			name := entry.Name()
-			switch name {
-			case secretKeyFilename, "rules.json", "config.web.yml", "db.sqlite3", "db.sqlite3-wal", "data", "index.db":
-				return true
-			}
-			return name == database || name == database+"-wal" || (strings.HasPrefix(name, "index_") && strings.HasSuffix(name, ".db"))
-		})
 		if populated {
 			if selected != "" {
 				return fmt.Errorf("multiple data directories contain stored files: %q and %q; set app.directory or NOGON_DATA_DIR explicitly", selected, name)
@@ -777,6 +834,26 @@ func (c *Config) resolveDataDirectory() error {
 		c.App.Directory = legacy
 	}
 	return nil
+}
+
+// HasStoredData reports whether a directory contains recognizable Nogon or Hister storage.
+func (c *Config) HasStoredData(dir string) (bool, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false, err
+	}
+	var database string
+	if !strings.Contains(c.Server.Database, "=") && !filepath.IsAbs(c.Server.Database) {
+		database, _, _ = strings.Cut(filepath.Clean(c.Server.Database), string(filepath.Separator))
+	}
+	return slices.ContainsFunc(entries, func(entry os.DirEntry) bool {
+		name := entry.Name()
+		switch name {
+		case secretKeyFilename, "rules.json", "config.web.yml", "db.sqlite3", "db.sqlite3-wal", "data", "index.db":
+			return true
+		}
+		return name == database || name == database+"-wal" || (strings.HasPrefix(name, "index_") && strings.HasSuffix(name, ".db"))
+	}), nil
 }
 
 // getConfigSearchPaths returns the list of paths to search for config files
@@ -1485,70 +1562,115 @@ func (c *Config) baseURLParsed() (*url.URL, error) {
 }
 
 func (c *Config) LoadRules() error {
-	b, err := os.ReadFile(c.RulesPath())
-	if err != nil {
-		err = c.SaveRules()
-		if err != nil {
-			return err
-		}
-		b, err = os.ReadFile(c.RulesPath())
-		if err != nil {
-			return err
-		}
+	err := c.ReadRules()
+	if errors.Is(err, os.ErrNotExist) {
+		return c.SaveRules()
 	}
-	return c.parseRules(b)
+	return err
 }
 
-func (c *Config) parseRules(b []byte) error {
-	err := json.Unmarshal(b, &c.Rules)
-	if err != nil {
-		return err
+// ParseRules decodes stored rules and compiles their patterns for matching.
+func ParseRules(b []byte) (*Rules, error) {
+	rules := &Rules{}
+	if err := json.Unmarshal(b, rules); err != nil {
+		return nil, err
 	}
-	if c.Rules == nil {
-		c.Rules = &Rules{}
+	if err := rules.prepare(); err != nil {
+		return nil, err
 	}
-	if c.Rules.Allow == nil {
-		c.Rules.Allow = &Rule{ReStrs: make([]string, 0)}
+	return rules, nil
+}
+
+func (r *Rules) prepare() error {
+	for _, field := range []**Rule{&r.Allow, &r.Skip, &r.Priority, &r.Versioning} {
+		if *field == nil || (*field).ReStrs == nil {
+			*field = &Rule{ReStrs: []string{}}
+		}
 	}
-	if c.Rules.Skip == nil {
-		c.Rules.Skip = &Rule{ReStrs: make([]string, 0)}
+	if r.Aliases == nil {
+		r.Aliases = make(Aliases)
 	}
-	if c.Rules.Priority == nil {
-		c.Rules.Priority = &Rule{ReStrs: make([]string, 0)}
-	}
-	if c.Rules.Versioning == nil {
-		c.Rules.Versioning = &Rule{ReStrs: make([]string, 0)}
-	}
-	if c.Rules.Aliases == nil {
-		c.Rules.Aliases = make(Aliases)
-	}
-	return c.Rules.Compile()
+	return r.Compile()
 }
 
 func (c *Config) SaveRules() error {
-	f, err := os.OpenFile(c.RulesPath(), os.O_TRUNC|os.O_WRONLY|os.O_CREATE, 0o600)
+	return c.SetRules(c.Rules)
+}
+
+// SetRules validates and persists the candidate before making it active.
+func (c *Config) SetRules(rules *Rules) error {
+	if rules == nil {
+		rules = &Rules{}
+	}
+	if err := rules.prepare(); err != nil {
+		return err
+	}
+	data, err := json.MarshalIndent(rules, "", "  ")
 	if err != nil {
 		return err
 	}
-	if c.Rules == nil {
-		c.Rules = &Rules{
-			Allow:      &Rule{ReStrs: make([]string, 0)},
-			Skip:       &Rule{ReStrs: make([]string, 0)},
-			Priority:   &Rule{ReStrs: make([]string, 0)},
-			Versioning: &Rule{ReStrs: make([]string, 0)},
-			Aliases:    make(Aliases),
+	if err := writeRulesFile(c.RulesPath(), append(data, '\n')); err != nil {
+		return err
+	}
+	c.Rules = rules
+	return nil
+}
+
+func writeRulesFile(path string, data []byte) error {
+	mode := os.FileMode(0o600)
+	dir, _ := filepath.Split(path)
+	// Follow the final symlink, including a link to a file that has yet to
+	// be created. Replacing the link itself would disconnect the user's files.
+	for links := 0; ; links++ {
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			break
 		}
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if links >= 255 {
+				return errors.New("too many symlinks resolving rules file")
+			}
+			target, err := os.Readlink(path)
+			if err != nil {
+				return err
+			}
+			if !filepath.IsAbs(target) {
+				// Preserve .. after symlinked directories in a relative target.
+				target = dir + target
+			}
+			path = target
+			dir, _ = filepath.Split(path)
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("rules must be stored in a regular file")
+		}
+		// Check the existing file's write permissions before replacing it.
+		f, err := os.OpenFile(path, os.O_WRONLY, 0)
+		if err != nil {
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		mode = info.Mode().Perm()
+		break
 	}
-	e := json.NewEncoder(f)
-	e.SetIndent("", "  ")
-	if err = e.Encode(c.Rules); err != nil {
-		_ = f.Close()
+	if dir == "" {
+		dir = "."
+	}
+	staged, err := stageManagedFile(dir, ".nogon-rules-*", data)
+	if err != nil {
 		return err
 	}
-	if err = f.Close(); err != nil {
+	defer func() { _ = os.Remove(staged) }()
+	if err := os.Chmod(staged, mode); err != nil {
 		return err
 	}
-	return c.LoadRules()
+	return replaceManagedFile(staged, path)
 }
 
 func (r *Rules) IsPriority(s string) bool {
@@ -1714,11 +1836,19 @@ func (c *Config) validateSemanticSearch() error {
 
 func webHotkeySchema() SettingSchema {
 	return SettingSchema{
-		Type: "dictionary", Control: "dictionary", Collection: "replace", Sensitivity: "none", MaxItems: 256,
-		KeyLabel: "Key combination", ValueLabel: "Action",
+		Type:        "dictionary",
+		Control:     "dictionary",
+		Collection:  "replace",
+		Sensitivity: "none",
+		MaxItems:    256,
+		KeyLabel:    "Key combination",
+		ValueLabel:  "Action",
 		Items: &SettingSchema{
-			Type: "string", Control: "select", Collection: "none", Sensitivity: "none",
-			Choices: slices.Clone(hotkeyActions),
+			Type:        "string",
+			Control:     "select",
+			Collection:  "none",
+			Sensitivity: "none",
+			Choices:     slices.Clone(hotkeyActions),
 			ChoiceLabels: map[string]string{
 				"select_previous_result":      "Select previous result",
 				"select_next_result":          "Select next result",

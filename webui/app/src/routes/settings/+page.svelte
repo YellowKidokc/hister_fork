@@ -2,20 +2,27 @@
   import { onMount, onDestroy, tick } from 'svelte';
   import { MediaQuery } from 'svelte/reactivity';
   import { beforeNavigate, goto } from '$app/navigation';
+  import { resolve } from '$app/paths';
   import { page } from '$app/state';
   import { Badge } from '@nogon/components/ui/badge';
   import { Button } from '@nogon/components/ui/button';
+  import { Input } from '@nogon/components/ui/input';
+  import { toast } from '@nogon/components/ui/sonner';
   import * as Tooltip from '@nogon/components/ui/tooltip';
   import * as Dialog from '@nogon/components/ui/dialog';
-  import { TriangleAlert } from '@lucide/svelte';
+  import { ChevronDown, Search, TriangleAlert } from '@lucide/svelte';
   import { apiFetch, fetchConfig, resetConfig } from '#lib/api.js';
-  import { publicConfig } from '#lib/stores.js';
+  import { accessChangeInitiator, publicConfig } from '#lib/stores.js';
   import { redirectToAuth } from '#lib/auth-navigation.js';
   import SettingsField from '#lib/components/SettingsField.svelte';
   import SettingsAccess from '#lib/components/SettingsAccess.svelte';
   import {
     categoryLabels,
+    choiceLabel,
+    findSettings,
     groupSettings,
+    resolveSettingsDraft,
+    describeDraftValue,
     settingsRequest,
     readSettingsReview,
     reloadConfiguration,
@@ -26,6 +33,7 @@
     type SettingsDraft,
     type SettingsReview,
     type SettingEdit,
+    type SettingCondition,
     type SettingError,
     type SettingItemEditor,
     type SettingRemoval,
@@ -64,6 +72,8 @@
   });
   let message = $state(activityMessages.loading);
   let problem = $state('');
+  let searchQuery = $state('');
+  let summaryOpen = $state(false);
   const busy = $derived(workflow.phase === 'working');
   const denied = $derived(workflow.phase === 'denied');
   const needsReload = $derived(
@@ -80,27 +90,73 @@
   const category = $derived(
     categories.includes(requestedCategory) ? requestedCategory : (categories[0] ?? 'app'),
   );
-  const editedPaths = $derived(new Set([...Object.keys(edits), ...(editor ? [editor.path] : [])]));
+  const values = $derived(new Map(settings?.values.map((value) => [value.path, value]) ?? []));
+  const draftSettings = $derived(resolveSettingsDraft(settings?.fields ?? [], values, edits));
+  const visibleEditor = $derived(
+    editor && !draftSettings.unavailable.has(editor.path) ? editor : null,
+  );
+  const editedPaths = $derived(
+    new Set([...Object.keys(draftSettings.edits), ...(visibleEditor ? [visibleEditor.path] : [])]),
+  );
   const editCount = $derived(editedPaths.size);
   const dirty = $derived(editCount > 0);
+  const draftRows = $derived(
+    Array.from(editedPaths, (path) => ({
+      path,
+      field: settings?.fields.find((field) => field.path === path),
+      active: values.get(path),
+      edit: draftSettings.edits[path],
+    })),
+  );
+  const uninterruptedDraft = $derived(
+    draftRows.every(({ field, edit }) => !edit || field?.applies_without_reload),
+  );
+  $effect(() => {
+    if (!dirty) summaryOpen = false;
+  });
   const conflictCount = $derived(Object.keys(conflicts).length);
-  const values = $derived(new Map(settings?.values.map((value) => [value.path, value]) ?? []));
   const pendingValues = $derived(
     new Map(settings?.pending?.values?.map((value) => [value.path, value]) ?? []),
   );
+  const pendingSettings = $derived(resolveSettingsDraft(settings?.fields ?? [], pendingValues, {}));
+  const pendingChanges = $derived.by(() => {
+    if (!pendingValues.size) return pendingValues;
+    const active = resolveSettingsDraft(settings?.fields ?? [], values, {});
+    return new Map(
+      [...pendingValues].filter(
+        ([path, pending]) =>
+          !sameSetting(values.get(path), pending) ||
+          active.unavailable.has(path) !== pendingSettings.unavailable.has(path),
+      ),
+    );
+  });
   const localConfigFilename = $derived(
     [...(settings?.pending?.values ?? []), ...(settings?.values ?? [])]
       .find((value) => value.source.kind === 'file' && value.source.name)
       ?.source.name?.split(/[\\/]/)
       .pop(),
   );
-  const groups = $derived(groupSettings(settings?.fields ?? [], category));
+  // Keep rows with a pending change or an actionable error available for review.
+  const visibleFields = $derived(
+    settings?.fields.filter(
+      (field) =>
+        !draftSettings.unavailable.has(field.path) ||
+        field.available_when?.message ||
+        pendingChanges.has(field.path) ||
+        draftSettings.edits[field.path] ||
+        conflicts[field.path] ||
+        errors.some((error) => error.path === field.path),
+    ) ?? [],
+  );
+  const groups = $derived(groupSettings(visibleFields, category));
+  const matches = $derived(findSettings(settings?.fields ?? [], searchQuery));
 
   onMount(() => {
     void load();
   });
   onDestroy(() => {
     destroyed = true;
+    accessChangeInitiator.set(null);
     clearDraft();
     workflow = { phase: 'closed' };
   });
@@ -140,10 +196,10 @@
     };
   }
 
-  function showActivity(activity: SettingsActivity) {
+  function showActivity(activity: SettingsActivity, status = activityMessages[activity]) {
     if (workflow.phase !== 'working') return;
     workflow.activity = activity;
-    message = activityMessages[activity];
+    message = status;
   }
 
   function requireRefresh(required = true) {
@@ -234,6 +290,10 @@
     message = '';
   }
 
+  function showSavedToast(subject: string) {
+    if (!destroyed) toast.success(`Saved ${subject} for this instance.`, { id: 'settings-save' });
+  }
+
   async function finishAccess(outcome: 'confirmed' | 'cancelled' | 'ended') {
     const finish = beginWork('reconnecting');
     clearDraft();
@@ -248,11 +308,13 @@
       requireRefresh(false);
       problem = '';
       message = result;
+      if (outcome === 'confirmed') showSavedToast('access settings');
     } catch {
       requireRefresh();
       message = '';
       problem = `${result} Reopen Nogon at ${outcome === 'confirmed' ? 'the confirmed' : 'the original'} address and sign in to read the active settings.`;
     } finally {
+      accessChangeInitiator.set(null);
       finish();
     }
   }
@@ -361,7 +423,7 @@
             : 'Settings changed since you opened this page. Refresh settings before saving again.';
       } else {
         errors = error.fields;
-        problem = error.fields.length ? 'Please correct the highlighted settings.' : error.message;
+        problem = error.fields.length ? '' : error.message;
       }
     } else {
       problem = 'Could not reach the server. Please try again.';
@@ -414,8 +476,10 @@
     )
       return;
     const edit = collectionEdit(path, value);
-    const draft = Object.values(edits).filter((edit) => edit.path !== path);
-    if (edit) draft.push(edit);
+    const itemEdits = { ...edits };
+    if (edit) itemEdits[path] = edit;
+    else delete itemEdits[path];
+    const draft = Object.values(resolveSettingsDraft(settings.fields, values, itemEdits).edits);
     const finish = beginWork('checking');
     let otherErrors: SettingError[] = [];
     try {
@@ -476,11 +540,38 @@
     ].filter((error) => error.path.split('.')[0] === tab);
   }
 
-  function selectCategory(next: string) {
+  function categoryUrl(next: string, hash?: string) {
     const url = new URL(settingsUrl.href);
     if (next === 'app') url.searchParams.delete('tab');
     else url.searchParams.set('tab', next);
-    if (url.href !== settingsUrl.href) void goto(url, { shallow: true });
+    if (hash !== undefined) url.hash = hash;
+    return url.href;
+  }
+
+  function selectCategory(next: string) {
+    searchQuery = '';
+    const url = categoryUrl(next);
+    if (url !== settingsUrl.href) void goto(url, { shallow: true });
+  }
+
+  async function followSettingLink(
+    event: MouseEvent & { currentTarget: HTMLAnchorElement },
+    controlId?: string,
+  ) {
+    if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    event.preventDefault();
+    const { href, hash } = event.currentTarget;
+    searchQuery = '';
+    if (href !== settingsUrl.href) await goto(href, { shallow: true });
+    await tick();
+    const row = document.getElementById(decodeURIComponent(hash.slice(1)));
+    const member = controlId ? document.getElementById(controlId) : null;
+    const control =
+      member ??
+      row?.querySelector<HTMLElement>(
+        'input:enabled, select:enabled, textarea:enabled, button[role="switch"]:enabled, button[id$="-add"]:enabled',
+      );
+    (control ?? row)?.focus();
   }
 
   function tabKeydown(event: KeyboardEvent, index: number) {
@@ -518,7 +609,7 @@
       access ||
       busy ||
       !dirty ||
-      editor ||
+      visibleEditor ||
       needsReload ||
       settings.pending ||
       conflictCount
@@ -526,8 +617,9 @@
       return;
     const draft: SettingsDraft = {
       revision: settings.revision,
-      edits: JSON.parse(JSON.stringify(Object.values(edits))),
+      edits: JSON.parse(JSON.stringify(Object.values(draftSettings.edits))),
     };
+    const uninterrupted = uninterruptedDraft;
     if (accepted && JSON.stringify(accepted.draft) !== JSON.stringify(draft)) {
       dismissReview();
       problem = 'The draft changed. Save and apply again to review the current changes.';
@@ -542,19 +634,26 @@
         message = 'Review the sensitive changes before applying this draft.';
         return;
       }
-      showActivity('applying');
+      showActivity('applying', uninterrupted ? 'Applying settings…' : undefined);
       const result = await settingsRequest<PendingAccess | { saved: boolean }>(
         '/apply',
         accepted ? { ...accepted.draft, acknowledgment: accepted.acknowledgment } : draft,
       );
       if ('deadline' in result) {
+        if (result.confirmation_token && !destroyed) accessChangeInitiator.set($publicConfig);
         startAccess({ destination: result.destination_url, initial: result });
         return;
       }
       clearDraft();
-      showActivity('reconnecting');
+      showActivity('reconnecting', uninterrupted ? 'Reading active settings…' : undefined);
       await readActive();
       message = 'Settings saved and applied.';
+      const path = draft.edits[0].path;
+      showSavedToast(
+        draft.edits.length === 1
+          ? `“${settings.fields.find((field) => field.path === path)?.label ?? path}”`
+          : `${draft.edits.length} settings`,
+      );
     } catch (error) {
       const activity = workflow.phase === 'working' ? workflow.activity : undefined;
       const submitted = activity === 'applying' || activity === 'reconnecting';
@@ -602,7 +701,6 @@
       finish();
     }
   }
-
   let retryingEmbeddings = $state(false);
   let retryEmbeddingMessage = $state('');
 
@@ -627,26 +725,126 @@
   }
 </script>
 
-<svelte:head><title>Settings | Nogon</title></svelte:head>
+<svelte:head><title>Instance settings | Nogon</title></svelte:head>
 <svelte:window onbeforeunload={beforeUnload} />
+
+{#snippet requirements(condition: SettingCondition, ancestors: string[])}
+  {#each condition.any_of as path, index}
+    {@const prerequisite = settings?.fields.find((field) => field.path === path)}
+    {#if index > 0}
+      or
+    {/if}
+    {#if prerequisite && !draftSettings.unavailable.has(path)}
+      <a
+        href={categoryUrl(prerequisite.category, `setting-${path}-row`)}
+        onclick={followSettingLink}
+        class="text-nogon-indigo underline underline-offset-2"
+      >
+        {prerequisite.label}
+      </a>
+    {:else}
+      {prerequisite?.label ?? path}
+      {#if prerequisite?.available_when && !ancestors.includes(path)}
+        (requires {@render requirements(prerequisite.available_when, [...ancestors, path])})
+      {/if}
+    {/if}
+    {#if condition.values?.length && prerequisite}
+      set to {condition.values.map((value) => choiceLabel(prerequisite.schema, value)).join(' or ')}
+    {/if}
+  {/each}
+{/snippet}
 
 <div class="bg-page-bg text-text-brand flex min-h-0 flex-1 flex-col">
   <div class="flex min-h-0 w-full flex-1 flex-col pt-5">
     <div class="flex shrink-0 flex-col px-4 md:px-6">
-      <div class="flex items-center justify-between gap-3">
-        <h2 class="font-space text-2xl font-bold tracking-tight">Settings</h2>
-        {#if !denied && !access}<Button
-            type="button"
-            variant="outline"
-            disabled={busy}
-            onclick={refreshSettings}
-            size="sm">Refresh settings</Button
-          >{/if}
+      <div class="flex flex-wrap items-center justify-between gap-2">
+        <h2 class="font-space text-2xl font-bold tracking-tight">Instance settings</h2>
+        {#if !denied && !access}
+          <div class="flex flex-wrap items-center gap-3">
+            <a
+              href={resolve('/preferences')}
+              class="text-nogon-indigo text-sm underline underline-offset-2"
+            >
+              My preferences
+            </a>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={busy}
+              onclick={refreshSettings}
+              size="sm"
+            >
+              Refresh settings
+            </Button>
+          </div>
+        {/if}
       </div>
-      <p class="text-text-brand-muted my-2 text-sm">
-        Configure appearance, search behavior, logging, indexing, crawling, extraction and web
-        shortcuts. Other settings are shown for reference.
-      </p>
+      {#if settings && !denied && !access}
+        <search class="my-2 w-full max-w-xl">
+          <div class="relative">
+            <Search
+              aria-hidden="true"
+              class="text-text-brand-muted pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2"
+            />
+            <Input
+              type="search"
+              aria-label="Find a setting"
+              placeholder="Find a setting"
+              class="pl-9"
+              bind:value={searchQuery}
+            />
+          </div>
+          <p
+            aria-live="polite"
+            class={searchQuery.trim() && !matches.length
+              ? 'text-text-brand-muted p-2 text-sm'
+              : 'sr-only'}
+          >
+            {#if searchQuery.trim()}
+              {matches.length
+                ? `${matches.length} matching ${matches.length === 1 ? 'setting' : 'settings'}`
+                : 'No matching settings.'}
+            {/if}
+          </p>
+          {#if matches.length}
+            <ul
+              aria-label="Matching settings"
+              class="border-border-brand-muted bg-card-surface mt-1 max-h-[30dvh] overflow-y-auto overscroll-contain border text-sm"
+            >
+              {#each matches as match (match.path)}
+                {@const field = match.field}
+                {@const requirement = [match.availableWhen, field.available_when].find(
+                  (condition) => !draftSettings.isAvailable(condition),
+                )}
+                {#snippet resultLabel()}
+                  <span class="font-medium">{match.label}</span>
+                  <span class="text-text-brand-muted block text-xs break-words">
+                    {categoryLabels[field.category] ?? field.category} · {match.path}
+                  </span>
+                {/snippet}
+                <li>
+                  {#if requirement}
+                    <div class="px-3 py-2">
+                      {@render resultLabel()}
+                      <p class="mt-1 text-sm">
+                        Requires {@render requirements(requirement, [field.path])}
+                      </p>
+                    </div>
+                  {:else}
+                    <a
+                      href={categoryUrl(field.category, `setting-${field.path}-row`)}
+                      onclick={(event) => followSettingLink(event, match.controlId)}
+                      class="hover:bg-muted-surface focus-visible:bg-muted-surface block px-3 py-2"
+                    >
+                      {@render resultLabel()}
+                    </a>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
+        </search>
+      {/if}
       {#if settings && !denied && !access && $publicConfig?.canConfigure && $publicConfig?.semanticEnabled}
         <div class="my-2 flex flex-wrap items-center gap-2">
           <Button
@@ -663,12 +861,32 @@
             </p>{/if}
         </div>
       {/if}
-      {#if problem}<div role="alert" class="text-nogon-rose my-2 text-sm">
-          <p>{problem}{needsReload && dirty ? ' Your draft is still here.' : ''}</p>
-          {#each errors.filter((error) => !error.path || !categories.includes(error.path.split('.')[0])) as error}<p
-            >
-              {error.message}
-            </p>{/each}
+      {#if problem || errors.length}<div role="alert" class="text-nogon-rose my-2 text-sm">
+          <p>
+            {problem || 'Please correct the highlighted settings.'}{needsReload && dirty
+              ? ' Your draft is still here.'
+              : ''}
+          </p>
+          {#if errors.length}
+            <ul class="max-h-[25dvh] list-disc space-y-1 overflow-y-auto pl-5">
+              {#each errors as error}
+                {@const field = settings?.fields.find((field) => field.path === error.path)}
+                <li>
+                  {#if field && values.has(field.path)}
+                    <a
+                      href={categoryUrl(field.category, `setting-${field.path}-row`)}
+                      onclick={followSettingLink}
+                      class="underline underline-offset-2"
+                    >
+                      {field.label}: {error.message}
+                    </a>
+                  {:else}
+                    {error.message}
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          {/if}
         </div>{/if}
       {#if !settings || denied}
         <p role="status" class="text-text-brand-muted my-2 text-sm">{message}</p>
@@ -706,10 +924,11 @@
                   : ''} {category === item
                   ? 'border-nogon-indigo text-text-brand lg:bg-nogon-indigo/10 font-semibold'
                   : 'text-text-brand-muted border-transparent font-medium'}"
-                >{categoryLabels[item] ?? item}{count
-                  ? ` (${count} ${count === 1 ? 'error' : 'errors'})`
-                  : ''}</button
               >
+                {categoryLabels[item] ?? item}{count
+                  ? ` (${count} ${count === 1 ? 'error' : 'errors'})`
+                  : ''}
+              </button>
               {#if unsavedCount}
                 <span id={`tab-${item}-unsaved`} hidden>{unsavedDescription}</span>
                 <Tooltip.Provider delayDuration={0}>
@@ -724,8 +943,9 @@
                         variant="outline"
                         aria-hidden="true"
                         class="border-nogon-indigo/30 bg-nogon-indigo/10 text-text-brand min-w-5 px-1.5 tabular-nums"
-                        >{unsavedCount}</Badge
                       >
+                        {unsavedCount}
+                      </Badge>
                     </Tooltip.Trigger>
                     <Tooltip.Content role="tooltip" side="bottom" sideOffset={6}>
                       {unsavedDescription}
@@ -777,8 +997,10 @@
                         type="button"
                         class="bg-amber-400 text-amber-950 hover:bg-amber-300"
                         disabled={busy}
-                        onclick={applyConfiguration}>Reload configuration</Button
+                        onclick={applyConfiguration}
                       >
+                        Reload configuration
+                      </Button>
                     {:else}
                       <p>
                         {settings.pending.status === 'unreadable'
@@ -798,10 +1020,10 @@
               <div class="space-y-6">
                 {#if category === 'semantic_search'}
                   <p class="text-text-brand-muted text-sm">
-                    Saving does not start reindexing or test the embedding endpoint. Run <code
-                      >nogon reindex</code
-                    > to rebuild existing embeddings when needed. Ranking and query settings apply without
-                    reindexing.
+                    Saving does not start reindexing or test the embedding endpoint. Run <code>
+                      nogon reindex
+                    </code> to rebuild existing embeddings when needed. Ranking and query settings apply
+                    without reindexing.
                   </p>
                 {:else if category === 'extractors'}
                   <p class="text-text-brand-muted text-sm">
@@ -827,11 +1049,17 @@
                     <div>
                       {#each group.fields as field (field.path)}
                         {@const active = values.get(field.path)}
-                        {@const pending = pendingValues.get(field.path)}
+                        {@const pending = pendingChanges.get(field.path)}
+                        {@const available = !draftSettings.unavailable.has(field.path)}
+                        {@const pendingAvailable = !pendingSettings.unavailable.has(field.path)}
                         {#if active}<SettingsField
                             {field}
                             {active}
-                            edit={edits[field.path]}
+                            {available}
+                            isAvailable={draftSettings.isAvailable}
+                            inputEdit={edits[field.path]}
+                            edit={draftSettings.edits[field.path] ??
+                              (conflicts[field.path] ? edits[field.path] : undefined)}
                             conflict={conflicts[field.path]}
                             errors={errors
                               .filter((error) => error.path === field.path)
@@ -846,8 +1074,15 @@
                             onUndoRemoval={undoRemoval}
                             onEdit={(edit) => update(field.path, edit)}
                           />{/if}
-                        {#if pending && !sameSetting(active, pending)}
-                          <SettingsField {field} active={pending} preview onEdit={() => {}} />
+                        {#if pending}
+                          <SettingsField
+                            {field}
+                            active={pending}
+                            available={pendingAvailable}
+                            isAvailable={pendingSettings.isAvailable}
+                            preview
+                            onEdit={() => {}}
+                          />
                         {/if}
                       {/each}
                     </div>
@@ -869,41 +1104,57 @@
               <div class="min-w-0 sm:flex-1">
                 {#if editor}
                   <p class="text-text-brand text-sm">
-                    Finish or cancel the open item before saving.
+                    {visibleEditor
+                      ? 'Finish or cancel the open item before saving.'
+                      : 'This unfinished item is hidden. Restore its prerequisite to keep editing, or cancel the item to edit another. Saving discards the unfinished item.'}
                   </p>
                   <div class="flex flex-wrap gap-2">
+                    {#if visibleEditor}<Button
+                        type="button"
+                        variant="link"
+                        size="sm"
+                        disabled={busy}
+                        onclick={async () => {
+                          if (!editor) return;
+                          selectCategory(editor.path.split('.')[0]);
+                          await tick();
+                          document
+                            .getElementById(`setting-${editor.path}`)
+                            ?.scrollIntoView({ block: 'nearest' });
+                        }}
+                      >
+                        Continue editing
+                      </Button>{/if}
                     <Button
                       type="button"
                       variant="link"
                       size="sm"
                       disabled={busy}
-                      onclick={async () => {
-                        if (!editor) return;
-                        selectCategory(editor.path.split('.')[0]);
-                        await tick();
-                        document
-                          .getElementById(`setting-${editor.path}`)
-                          ?.scrollIntoView({ block: 'nearest' });
-                      }}>Continue editing</Button
+                      onclick={() => changeEditor(null)}
                     >
-                    <Button
-                      type="button"
-                      variant="link"
-                      size="sm"
-                      disabled={busy}
-                      onclick={() => changeEditor(null)}>Cancel edit</Button
-                    >
+                      Cancel edit
+                    </Button>
                   </div>
                 {/if}
-                <p
-                  aria-live="polite"
-                  aria-atomic="true"
-                  class="text-sm {dirty ? 'text-text-brand font-medium' : 'text-text-brand-muted'}"
-                >
-                  {dirty
-                    ? `${editCount} unsaved ${editCount === 1 ? 'change' : 'changes'}`
-                    : 'No unsaved changes'}
-                </p>
+                <div aria-live="polite" aria-atomic="true" class="text-sm">
+                  {#if dirty}
+                    <button
+                      type="button"
+                      aria-expanded={summaryOpen}
+                      aria-controls="settings-draft-summary"
+                      onclick={() => (summaryOpen = !summaryOpen)}
+                      class="text-text-brand hover:text-nogon-indigo inline-flex min-h-8 cursor-pointer items-center gap-1.5 font-medium"
+                    >
+                      {editCount} unsaved {editCount === 1 ? 'change' : 'changes'}
+                      <ChevronDown
+                        aria-hidden="true"
+                        class="size-4 {summaryOpen ? 'rotate-180' : ''}"
+                      />
+                    </button>
+                  {:else}
+                    <p class="text-text-brand-muted">No unsaved changes</p>
+                  {/if}
+                </div>
                 <p
                   role="status"
                   class="text-text-brand-muted text-xs break-words {message ? 'mt-1' : ''}"
@@ -917,21 +1168,87 @@
                   variant="ghost"
                   disabled={busy || !dirty}
                   onclick={discard}
-                  class="text-text-brand-secondary px-2 sm:px-3">Discard changes</Button
+                  class="text-text-brand-secondary px-2 sm:px-3"
                 >
+                  Discard changes
+                </Button>
                 <Button
                   id="save-settings"
                   type="submit"
                   disabled={busy ||
                     !dirty ||
-                    !!editor ||
+                    !!visibleEditor ||
                     needsReload ||
                     !!settings.pending ||
                     conflictCount > 0}
-                  class="px-2 sm:px-4">Save and apply</Button
+                  class="px-2 sm:px-4"
                 >
+                  Save and apply
+                </Button>
               </div>
             </div>
+            {#if dirty}
+              <section
+                id="settings-draft-summary"
+                aria-label="Draft changes"
+                hidden={!summaryOpen}
+                class="border-border-brand-muted mt-2 max-h-[30dvh] w-full max-w-5xl overflow-y-auto overscroll-contain border-t py-2 text-sm [overflow-wrap:anywhere]"
+              >
+                {#if summaryOpen}
+                  {#if draftRows.some(({ edit }) => edit)}
+                    <p class="mb-1 font-medium">
+                      {uninterruptedDraft
+                        ? 'Service will stay available while saving.'
+                        : 'Saving may briefly interrupt service.'}
+                    </p>
+                  {/if}
+                  <ul class="divide-border-brand-muted divide-y">
+                    {#each draftRows as { path, field, active, edit } (path)}
+                      <li class="space-y-1 py-2">
+                        <div class="font-medium">
+                          {#if field}
+                            <span class="text-text-brand-muted">
+                              {categoryLabels[field.category] ?? field.category} /
+                            </span>
+                            {#if active}
+                              <a
+                                href={categoryUrl(field.category, `setting-${path}-row`)}
+                                onclick={followSettingLink}
+                                class="text-nogon-indigo underline underline-offset-2"
+                              >
+                                {field.label}
+                              </a>
+                            {:else}
+                              {field.label}
+                            {/if}
+                          {:else}
+                            {path}
+                          {/if}
+                        </div>
+                        {#if field && active}
+                          <dl class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+                            <dt class="text-text-brand-muted">Current</dt>
+                            <dd class="whitespace-pre-wrap">
+                              {describeDraftValue(field, active)}
+                            </dd>
+                            {#if edit}
+                              <dt class="text-text-brand-muted">Proposed</dt>
+                              <dd class="whitespace-pre-wrap">
+                                {describeDraftValue(field, active, edit, !!conflicts[path])}
+                              </dd>
+                            {/if}
+                          </dl>
+                        {/if}
+                        {#if conflicts[path]}<p>{conflicts[path]}</p>{/if}
+                        {#if visibleEditor?.path === path}<p>
+                            Unfinished item. Finish editing to include it in the draft.
+                          </p>{/if}
+                      </li>
+                    {/each}
+                  </ul>
+                {/if}
+              </section>
+            {/if}
           </div>
         </form>
       </div>

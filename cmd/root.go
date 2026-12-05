@@ -5,6 +5,7 @@
 package cmd
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -94,6 +96,11 @@ func applyCrawlerBackendFlags(cmd *cobra.Command) {
 		cfg.Crawler.Backend = b
 	}
 	if opts, _ := cmd.Flags().GetStringToString("backend-option"); len(opts) > 0 {
+		for name := range opts {
+			if cfg.Crawler.InactiveBackendOption(name) {
+				exit(1, fmt.Sprintf("crawler backend %q does not support option %q", cfg.Crawler.Backend, name))
+			}
+		}
 		cfg.Crawler.BackendOptions = stringToAnyMap(opts)
 	}
 	if cmd.Flags().Changed("proxy") {
@@ -172,15 +179,22 @@ var listenCmd = &cobra.Command{
 	Short: "Start the Nogon HTTP server",
 	Long:  `Start the Nogon HTTP server and watch configured directories for file changes.`,
 	RunE: func(cmd *cobra.Command, _ []string) error {
-		idx := initIndex(model.ReadWrite)
-		if (cfg.App.AccessToken != "" || cfg.App.UserHandling) && strings.HasPrefix(cfg.BaseURL(""), "http://") {
-			log.Warn().Msg("Using authentication without https. Credentials and sessions are sent in plain text network requests.")
-		}
 		ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		server.Version = Version
-		return server.Listen(ctx, cfg, idx, listenConfigOverrides(cmd)...)
+		return serve(ctx, nil, listenConfigOverrides(cmd)...)
 	},
+}
+
+func serve(ctx context.Context, ready func(), overrides ...config.Override) error {
+	idx, err := initIndex(model.ReadWrite)
+	if err != nil {
+		return err
+	}
+	if (cfg.App.AccessToken != "" || cfg.App.UserHandling) && strings.HasPrefix(cfg.BaseURL(""), "http://") {
+		log.Warn().Msg("Using authentication without https. Credentials and sessions are sent in plain text network requests.")
+	}
+	server.Version = Version
+	return server.ListenWithReady(ctx, cfg, idx, ready, overrides...)
 }
 
 func exit(errno int, msg string) {
@@ -241,13 +255,21 @@ func init() {
 	bindConfigFlag(rootCmd.PersistentFlags(), "token", "app.access_token")
 	rootCmd.PersistentFlags().Int("client-timeout", 0, "HTTP client timeout in seconds (default 10; explicitly set 0 to disable the timeout)")
 
-	rootCmd.AddCommand(listenCmd)
+	rootCmd.AddCommand(listenCmd, newServiceCommand(runtime.GOOS, nativeServiceCommand))
 	rootCmd.AddCommand(configCmd, doctorCmd)
 	configCmd.AddCommand(configCreateCmd, configPathCmd, configShowCmd, configValidateCmd)
 	configCreateCmd.Flags().Bool("full", false, "Write all default settings as active YAML values")
 	addOutputFormatFlag(doctorCmd)
 	rootCmd.AddCommand(listURLsCmd)
 	rootCmd.AddCommand(listFilesCmd)
+	rootCmd.AddCommand(addCmd)
+	addCmd.AddCommand(addDocumentCmd)
+	addDocumentCmd.Flags().String("title", "", "Document title")
+	addDocumentCmd.Flags().String("text", "", "Plain text content")
+	addDocumentCmd.Flags().String("text-file", "", "Read plain text from a file, or from standard input with -")
+	addDocumentCmd.Flags().String("label", "", "Label to attach to the document")
+	addDocumentCmd.Flags().Bool("ignore-rules", false, ignoreRulesFlagUsage)
+	addDocumentCmd.MarkFlagsMutuallyExclusive("text", "text-file")
 	rootCmd.AddCommand(indexCmd)
 	rootCmd.AddCommand(exportCmd)
 	rootCmd.AddCommand(importCmd)
@@ -397,6 +419,10 @@ func initialize(cmd *cobra.Command) {
 		zerolog.SetGlobalLevel(zerolog.DebugLevel)
 	}
 	initConfig(cmd)
+	configureRuntime()
+}
+
+func configureRuntime() {
 	if cfg.Crawler.UserAgent != "" {
 		UserAgent = cfg.Crawler.UserAgent
 	}
@@ -456,15 +482,21 @@ func initLog() {
 }
 
 func initDB(accessMode model.AccessMode) {
+	if err := openDB(accessMode); err != nil {
+		exit(1, err.Error())
+	}
+}
+
+func openDB(accessMode model.AccessMode) error {
 	initialize := model.Init
 	if accessMode == model.ReadOnly {
 		initialize = model.InitReadOnly
 	}
-	err := initialize(cfg)
-	if err != nil {
-		exit(1, err.Error())
+	if err := initialize(cfg); err != nil {
+		return err
 	}
 	log.Debug().Msg("Database initialization complete")
+	return nil
 }
 
 func initExtractor() {
@@ -489,9 +521,13 @@ func embeddingConfigWarning(storedFingerprint, activeFingerprint string) string 
 	return "The semantic search embedding configuration differs from the indexed configuration. Run `nogon reindex` to update your embeddings."
 }
 
-func initIndex(accessMode model.AccessMode) *indexer.Indexer {
-	initDB(accessMode)
-	initExtractor()
+func initIndex(accessMode model.AccessMode) (*indexer.Indexer, error) {
+	if err := openDB(accessMode); err != nil {
+		return nil, err
+	}
+	if err := extractor.Init(cfg.Extractors); err != nil {
+		return nil, fmt.Errorf("initialize extractors: %w", err)
+	}
 	indexCfg := cfg
 	if accessMode == model.ReadOnly {
 		// Offline URL listing does not need a vector store or embedding workers
@@ -502,21 +538,21 @@ func initIndex(accessMode model.AccessMode) *indexer.Indexer {
 	}
 	idx, err := indexer.New(indexCfg)
 	if err != nil {
-		exit(1, "Indexer initialization error: "+err.Error())
+		return nil, fmt.Errorf("indexer initialization error: %w", err)
 	}
 	v, storedFingerprint, err := idx.GetMetadata()
 	if err != nil {
-		exit(1, "Failed to retrieve index metadata: "+err.Error())
+		return nil, fmt.Errorf("failed to retrieve index metadata: %w", err)
 	}
 	storedEmbeddingFingerprint, err := idx.GetEmbeddingFingerprint()
 	if err != nil {
-		exit(1, "Failed to retrieve embedding configuration metadata: "+err.Error())
+		return nil, fmt.Errorf("failed to retrieve embedding configuration metadata: %w", err)
 	}
 	metadataMissing := v == -1 || storedFingerprint == ""
 	if metadataMissing {
 		legacyMetadata, err := model.GetLegacyIndexerMetadata()
 		if err != nil {
-			exit(1, "Failed to retrieve legacy index metadata: "+err.Error())
+			return nil, fmt.Errorf("failed to retrieve legacy index metadata: %w", err)
 		}
 		if legacyMetadata != nil {
 			if v == -1 {
@@ -536,7 +572,7 @@ func initIndex(accessMode model.AccessMode) *indexer.Indexer {
 	}
 	if metadataMissing {
 		if err := idx.SetMetadata(v, storedFingerprint); err != nil {
-			exit(1, "Failed to store index metadata: "+err.Error())
+			return nil, fmt.Errorf("failed to store index metadata: %w", err)
 		}
 	}
 	if indexer.Version > v {
@@ -550,7 +586,7 @@ func initIndex(accessMode model.AccessMode) *indexer.Indexer {
 		log.Warn().Msg(warning)
 	}
 	log.Debug().Msg("Indexer initialization complete")
-	return idx
+	return idx, nil
 }
 
 func newClient(extraOpts ...client.Option) *client.Client {

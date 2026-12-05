@@ -79,6 +79,7 @@ func TestFieldCatalogPreservesEditorContract(t *testing.T) {
 			t.Fatalf("incomplete description for %s", field.Path)
 		}
 		ordinaryIndexer := field.Category == "indexer" && !strings.HasPrefix(field.Path, "indexer.pdf_parser.")
+		ordinaryIndexer = ordinaryIndexer || field.Path == "indexer.pdf_parser.selected" || field.Path == "indexer.pdf_parser.timeout"
 		ordinaryServer := slices.Contains([]string{"server.address", "server.base_url", "server.oauth_only", "server.max_batch_body_size", "server.metrics", "server.expose_version"}, field.Path)
 		ordinaryServer = ordinaryServer || (strings.HasPrefix(field.Path, "server.oauth.") && slices.Contains([]string{"client_id", "client_secret", "scopes", "disable_pkce"}, field.Path[strings.LastIndex(field.Path, ".")+1:]))
 		if field.Category != "app" && !ordinaryServer && !ordinaryIndexer && field.Category != "crawler" && field.Category != "semantic_search" && field.Path != "hotkeys.web" && field.Path != "sensitive_content_patterns" {
@@ -114,8 +115,42 @@ func TestFieldCatalogPreservesEditorContract(t *testing.T) {
 	if !slices.Equal(fields["app.color_scheme"].Schema.Choices, []string{"automatic", "light", "dark"}) || !slices.Equal(fields["app.log_format"].Schema.Choices, []string{"text", "json"}) {
 		t.Fatal("lost concrete select choices")
 	}
+	for path, label := range map[string]string{
+		"app.color_scheme":                     "Default theme",
+		"app.show_suggestions":                 "Show suggestions by default",
+		"app.open_results_on_new_tab":          "Open results in a new tab by default",
+		"semantic_search.similarity_threshold": "Default similarity threshold",
+		"semantic_search.semantic_weight":      "Default semantic weight",
+	} {
+		if got := fields[path].Label; got != label {
+			t.Errorf("%s label = %q, want %q", path, got, label)
+		}
+	}
+	if got := fields["app.color_scheme"].Schema.ChoiceLabels; !maps.Equal(got, map[string]string{
+		"automatic": "Use device theme", "light": "Light", "dark": "Dark",
+	}) {
+		t.Errorf("unexpected theme options: %v", got)
+	}
 	if toggle := fields["app.show_suggestions"]; toggle.Default != false || toggle.Schema.Control != "switch" {
 		t.Fatal("lost an explicit false default or boolean control")
+	}
+	for _, path := range []string{"indexer.languages", "indexer.language_detection_accuracy"} {
+		condition := fields[path].AvailableWhen
+		if condition == nil || !slices.Equal(condition.AnyOf, []string{"indexer.detect_languages"}) {
+			t.Errorf("%s must be available only when language detection is enabled", path)
+			continue
+		}
+		if condition.Message == "" || condition.ResetWhenUnavailable {
+			t.Errorf("%s must explain how to enable editing and retain the saved value when detection is off", path)
+		}
+	}
+	properties := fields["indexer.directories"].Schema.Items.Properties
+	owner := slices.IndexFunc(properties, func(p SettingProperty) bool { return p.Name == "user" })
+	if owner < 0 {
+		t.Fatal("missing watched directory owner")
+	}
+	if when := properties[owner].AvailableWhen; when == nil || !slices.Equal(when.AnyOf, []string{"app.user_handling"}) || when.ResetWhenUnavailable {
+		t.Error("directory ownership must follow User handling without clearing the owner")
 	}
 	searchURL := fields["app.search_url"]
 	if searchURL.Schema.Sensitivity != "none" || searchURL.Schema.Control != "url" || searchURL.Default != CreateDefaultConfig().App.SearchURL {
@@ -128,6 +163,28 @@ func TestFieldCatalogPreservesEditorContract(t *testing.T) {
 		if !fields[path].RequiresConfirmation {
 			t.Fatalf("lost confirmation requirement for %s", path)
 		}
+	}
+	public := fields["app.public"]
+	if public.Label != "Allow search without signing in" {
+		t.Errorf("unexpected anonymous search label: %q", public.Label)
+	}
+	raw, err := json.Marshal(public)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var metadata struct {
+		AvailableWhen struct {
+			AnyOf                []string `json:"any_of"`
+			Message              string   `json:"message"`
+			ResetWhenUnavailable bool     `json:"reset_when_unavailable"`
+		} `json:"available_when"`
+	}
+	if err := json.Unmarshal(raw, &metadata); err != nil {
+		t.Fatal(err)
+	}
+	condition := metadata.AvailableWhen
+	if !slices.Equal(condition.AnyOf, []string{"app.access_token", "app.user_handling", "server.proxy_auth_header"}) || !condition.ResetWhenUnavailable || !strings.Contains(condition.Message, "search and make changes") {
+		t.Errorf("anonymous search is missing its authentication prerequisites or explanation: %+v", condition)
 	}
 	if fields["app.directory"].ReadOnlyReason == "" || fields["app.log_file"].ReadOnlyReason == "" {
 		t.Fatal("storage locations became editable")
@@ -145,12 +202,13 @@ func TestFieldCatalogDescribesConfirmationConsequences(t *testing.T) {
 	}{
 		{name: "enable users", path: "app.user_handling", users: true, want: "Sign in again as an administrator"},
 		{name: "disable users with token", path: "app.user_handling", token: "private-token", want: "Access will use the instance token"},
-		{name: "disable all authentication", path: "app.user_handling", want: "without signing in"},
+		{name: "disable all authentication", path: "app.user_handling", want: "search and make changes without signing in"},
 		{name: "replace token", path: "app.access_token", token: "private-token", want: "Clients using it must use the configured token"},
 		{name: "clear token with users", path: "app.access_token", users: true, want: "The instance token selection will change"},
-		{name: "clear last credential", path: "app.access_token", want: "without signing in"},
+		{name: "clear last credential", path: "app.access_token", want: "search and make changes without signing in"},
 		{name: "enable public search", path: "app.public", token: "private-token", public: true, want: "Anonymous visitors will be able to search public documents"},
-		{name: "disable public search", path: "app.public", want: "Anonymous public search will be disabled"},
+		{name: "disable public search", path: "app.public", token: "private-token", want: "Visitors will need to sign in to search"},
+		{name: "removing authentication already explains open search", path: "app.public"},
 		{name: "local IPv4", path: "server.address", address: "127.0.0.1:4433", want: "Only connections from this machine"},
 		{name: "local IPv6", path: "server.address", address: "[::1]:4433", want: "Only connections from this machine"},
 		{name: "external listener", path: "server.address", address: "0.0.0.0:4433", want: "connections from other machines"},
@@ -176,7 +234,7 @@ func TestFieldCatalogDescribesConfirmationConsequences(t *testing.T) {
 			current.App.AccessToken = "previous-private-token"
 			current.Server.Address = "192.0.2.1:4433"
 			message := field.Confirmation.Describe(current, candidate)
-			if !strings.Contains(message, tc.want) || strings.Contains(message, "private-token") {
+			if (tc.want == "" && message != "") || !strings.Contains(message, tc.want) || strings.Contains(message, "private-token") {
 				t.Fatalf("unsafe or inaccurate consequence for %s: %q", tc.path, message)
 			}
 			after, err := yaml.Marshal(candidate)
@@ -642,6 +700,25 @@ func TestEmbeddingEndpointRejectsCredentials(t *testing.T) {
 					t.Fatalf("ordinary endpoint query was rejected: %v", fields)
 				}
 			})
+		}
+	}
+}
+
+func TestSemanticSearchSettingsAvailability(t *testing.T) {
+	for _, field := range FieldCatalog() {
+		if field.Category != "semantic_search" {
+			continue
+		}
+		switch field.Path {
+		case "semantic_search.enable", "semantic_search.embedding_endpoint":
+			if field.AvailableWhen != nil {
+				t.Errorf("%s must stay available while semantic search is off", field.Path)
+			}
+		default:
+			condition := field.AvailableWhen
+			if condition == nil || !slices.Equal(condition.AnyOf, []string{"semantic_search.enable"}) || condition.ResetWhenUnavailable {
+				t.Errorf("%s must follow semantic search and keep its saved value while off", field.Path)
+			}
 		}
 	}
 }
@@ -1289,8 +1366,25 @@ func TestCrawlerBackendOptionDrafts(t *testing.T) {
 			t.Errorf("accepted unsupported options %s: %v", value, errors)
 		}
 	}
-	if candidate, errors := loaded.PrepareDraft([]SettingEdit{{Path: "crawler.backend", Action: "set", Value: json.RawMessage(`"http"`)}}); candidate != nil || len(errors) == 0 {
-		t.Fatal("accepted options for the wrong backend")
+	for _, backend := range []string{"http", "chromedp", "bidi"} {
+		value, _ := json.Marshal(backend)
+		switched, errors := loaded.PrepareDraft([]SettingEdit{{Path: "crawler.backend", Action: "set", Value: value}})
+		if switched == nil || len(errors) > 0 || !maps.Equal(switched.Crawler.BackendOptions, next.Crawler.BackendOptions) {
+			t.Fatalf("switching to %s must retain saved backend options: %v", backend, errors)
+		}
+		write, err := switched.StageManaged()
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = write.Commit()
+		_ = write.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		loaded, _, err = LoadForInspection(filename, true)
+		if err != nil || loaded.Crawler.Backend != backend || !maps.Equal(loaded.Crawler.BackendOptions, next.Crawler.BackendOptions) {
+			t.Fatalf("reloading %s lost saved backend options: %v", backend, err)
+		}
 	}
 	cleared, fields := loaded.PrepareDraft([]SettingEdit{{Path: "crawler.backend", Action: "set", Value: json.RawMessage(`"http"`)}, {Path: "crawler.backend_options", Action: "set", Value: json.RawMessage(`{}`)}})
 	if cleared == nil || len(fields) > 0 || len(cleared.Crawler.BackendOptions) != 0 {
@@ -1304,6 +1398,35 @@ func TestCrawlerBackendOptionDrafts(t *testing.T) {
 			t.Fatal("managed file allowed restricted options")
 		}
 	}
+}
+
+func TestCrawlerBackendControlsFollowSelectedBackend(t *testing.T) {
+	for _, field := range FieldCatalog() {
+		if field.Path != "crawler.backend_options" {
+			continue
+		}
+		expected := map[string][]string{
+			"http":     {},
+			"chromedp": {"capture_delay"},
+			"bidi":     {"capture_delay", "host", "port", "socket"},
+		}
+		for backend, want := range expected {
+			matches := func(condition *SettingAvailability) bool {
+				return condition == nil || (slices.Equal(condition.AnyOf, []string{"crawler.backend"}) && slices.Contains(condition.Values, backend))
+			}
+			var visible []string
+			for _, property := range field.Schema.Properties {
+				if matches(field.AvailableWhen) && matches(property.AvailableWhen) {
+					visible = append(visible, property.Name)
+				}
+			}
+			if !slices.Equal(visible, want) {
+				t.Errorf("%s shows %v, want %v", backend, visible, want)
+			}
+		}
+		return
+	}
+	t.Fatal("backend options absent")
 }
 
 func TestCrawlerDraftSettings(t *testing.T) {
@@ -1385,6 +1508,11 @@ func TestIndexerDraftSettings(t *testing.T) {
 		{"indexer.languages", `["en", "unknown-language"]`},
 		{"indexer.language_detection_accuracy", `"invalid"`},
 		{"indexer.pdf_parser.command", `"executable"`},
+		{"indexer.pdf_parser.args", `["argument"]`},
+		{"indexer.pdf_parser.profiles", `{"custom":{"command":"executable"}}`},
+		{"indexer.pdf_parser.profiles.custom.command", `"executable"`},
+		{"indexer.pdf_parser.selected", `"/unlisted/executable"`},
+		{"indexer.pdf_parser.timeout", "0"},
 		{"indexer", `{"pdf_parser":{"command":"executable"}}`},
 	} {
 		candidate, errors := c.PrepareDraft([]SettingEdit{{Path: tc.path, Action: "set", Value: json.RawMessage(tc.value)}})
@@ -1395,6 +1523,59 @@ func TestIndexerDraftSettings(t *testing.T) {
 	cleared, errors := next.PrepareDraft([]SettingEdit{{Path: "indexer.languages", Action: "set", Value: json.RawMessage(`[]`)}})
 	if cleared == nil || len(errors) != 0 || len(cleared.Indexer.Languages) != 0 || !cleared.Source("indexer.languages").WebSelected {
 		t.Fatalf("cannot explicitly clear language restriction: %v", errors)
+	}
+}
+
+func TestPDFParserSettingsExplainProfileSetup(t *testing.T) {
+	cfg := CreateDefaultConfig()
+	for _, command := range []string{"", "reader"} {
+		cfg.Indexer.PDFParser.Command = command
+		fields := make(map[string]FieldMetadata)
+		for _, field := range cfg.FieldCatalog() {
+			fields[field.Path] = field
+		}
+		selector := fields["indexer.pdf_parser.selected"].Description
+		if !strings.Contains(selector, "main YAML file") || strings.Contains(selector, "Only the built in reader is available") != (command == "") {
+			t.Errorf("unexpected parser guidance with command %q: %s", command, selector)
+		}
+		profiles := fields["indexer.pdf_parser.profiles"]
+		if !strings.Contains(profiles.Label, "file only") || !strings.Contains(profiles.Description, "indexer.pdf_parser.profiles") || !strings.Contains(profiles.Description, "Reload configuration") {
+			t.Errorf("missing file setup instructions: %s: %s", profiles.Label, profiles.Description)
+		}
+	}
+}
+
+func TestPDFParserDraftResetAndLocks(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("NOGON_DATA_DIR", dir)
+	t.Setenv("NOGON__INDEXER__PDF_PARSER__TIMEOUT", "12")
+	filename := filepath.Join(dir, "config.yml")
+	if err := os.WriteFile(filename, []byte("indexer:\n  pdf_parser:\n    command: existing-reader\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	current, _, err := LoadForInspection(filename, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const selected = "indexer.pdf_parser.selected"
+	builtin, fields := current.PrepareDraft([]SettingEdit{{Path: selected, Action: "set", Value: json.RawMessage(`"builtin"`)}})
+	if len(fields) != 0 {
+		t.Fatal(fields)
+	}
+	command, err := builtin.Indexer.PDFParser.ResolveCommand()
+	if err != nil || command.Command != "" {
+		t.Fatalf("built in selection with an existing command: %+v, %v", command, err)
+	}
+	reset, fields := builtin.PrepareDraft([]SettingEdit{{Path: selected, Action: "reset"}})
+	if len(fields) != 0 {
+		t.Fatal(fields)
+	}
+	command, err = reset.Indexer.PDFParser.ResolveCommand()
+	if err != nil || command.Command != "existing-reader" || reset.Source(selected).WebSelected {
+		t.Fatalf("reset did not restore the configured command: %+v, %v", command, err)
+	}
+	if _, fields := reset.PrepareDraft([]SettingEdit{{Path: "indexer.pdf_parser.timeout", Action: "set", Value: json.RawMessage("42")}}); len(fields) != 1 || fields[0].Code != "locked" {
+		t.Fatalf("expected the environment to lock the timeout: %+v", fields)
 	}
 }
 
@@ -2002,6 +2183,9 @@ func TestRedactedConfigHidesCredentialsWithoutMutation(t *testing.T) {
 	c.Crawler.Proxy = "http://proxy-user:proxy-credential@localhost:8080?key=query-credential#fragment-credential"
 	c.SemanticSearch.APIKey = "embedding-credential"
 	c.Indexer.PDFParser.Args = []string{"--password", "pdf-credential"}
+	c.Indexer.PDFParser.Profiles = map[string]PDFParserCommand{
+		"sensitive_content_patterns": {Command: "reader", Args: []string{"profile-credential"}},
+	}
 	c.Extractors = map[string]*Extractor{"ytdlp": {Options: map[string]any{"extra_args": []string{"--password", "argument-credential"}, "nested": map[string]any{"api_key": "nested-credential"}}}}
 	values, err := c.Redacted()
 	if err != nil {

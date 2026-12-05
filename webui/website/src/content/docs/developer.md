@@ -166,6 +166,24 @@ permission or replace field validation.
 Field metadata includes a top level `category` and an optional display `group`.
 The backend catalog defines groups and field order; clients preserve that order
 when grouping fields within each category.
+
+A field can declare `available_when.any_of` with the paths of its prerequisites.
+A prerequisite must itself be available. A true switch, a populated string, or a stored
+credential satisfies the condition. Set `available_when.values` to match specific string
+values of a prerequisite. Object properties can use the same condition in a top level
+setting or a collection item. Replacing a top level object retains the stored values of
+hidden properties. Editing a collection item keeps its hidden properties in the draft
+so validation can check constraints such as directory ownership.
+The editor uses the current draft, including secret replacements, clears, and resets.
+It shows `available_when.message` in place of the control when no prerequisite applies.
+Omit the message to hide the row and any empty group. Rows with pending changes,
+validation errors, or draft conflicts remain visible for review.
+By default it omits drafts for unavailable fields and preserves their stored values.
+Set `reset_when_unavailable` inside the condition to include a reset of an editable web
+selection when the last prerequisite is removed. Undoing that edit restores the draft.
+Use `enabled_description` for switch help text that changes when enabled. Configuration
+validation enforces required combinations for all clients.
+
 Catalog entries declare a `ConfirmationPolicy` alongside the field schema.
 Its mode is `acknowledge` or `access`; its pure `Describe` function compares the
 current configuration with the validated candidate and returns an empty string
@@ -174,6 +192,8 @@ can require consent. Validation returns the decision for the actual draft.
 Read only preview permission is separate from confirmation and preserves source
 locks. The server owns acknowledgment binding and administrator checks.
 Extractor options implement `sdk.OptionDescriber`; their schemas and defaults stay with the extractor.
+An option can name a sibling boolean switch in `sdk.OptionMetadata.RequiresOption`.
+The registry resolves that key within the extractor and rejects missing switches and cycles.
 The built in registry registers editable field schemas with `config.RegisterExtractorSettings` during
 initialization so managed file loading uses the same types as draft validation without importing
 the extractor runtime into `config`. Undescribed options and executable controls remain file managed.
@@ -190,7 +210,7 @@ Secret fields use `set` with an action object such as `{"action":"keep"}`,
 `reset` remains a separate setting operation. Secret collection members use opaque references
 scoped to the current revision. Read fresh state after a conflict before rebuilding a collection
 edit. Do not submit redacted display text as a value or persist credentials in browser storage.
-Public `GET /api/config` exposes only the `canConfigure` capability for Settings navigation,
+Public `GET /api/config` exposes only the `canConfigure` capability for Instance settings navigation,
 not private editor state.
 
 Validation can preview `app.user_handling`, `app.access_token`, `app.public`, and
@@ -244,8 +264,13 @@ the two minute timeout, or a persistence failure restores the previous runtime w
 possible; restart loads the confirmed file. Competing saves and reloads return `409`
 while confirmation is pending. Source changes before confirmation are not overwritten.
 
-For ordinary changes, the runtime serializes saves with reloads, drains requests, stages private YAML
-beside `config.web.yml`, and commits it before publishing the replacement runtime.
+The runtime serializes saves with reloads and stages private YAML beside `config.web.yml`.
+When every edited field declares `applies_without_reload`, it commits the file and publishes
+the new request configuration and revision together. Set this flag in the field catalog when
+every consumer reads the value from a request snapshot or from disk when a new command starts.
+Active HTTP searches and WebSocket connections continue on the same runtime. Fields consumed
+by the indexer, workers, or route registration require a reload. A draft containing any field
+without the flag drains requests before publishing the replacement runtime.
 Saves with unchanged web selections preserve the file, runtime, and revision.
 Adding or removing an explicit selection is saved even when its value equals the default.
 The main file is never rewritten. Conflicts return `409`; field errors return
@@ -462,6 +487,12 @@ Authorization: Bearer <access-token>
 X-Access-Token: <access-token>
 ```
 
+For writes from curl, either token header is sufficient on its own. The server
+applies the usual CSRF checks when a request carries `Cookie`, `Origin`,
+`Referer`, or `Sec-Fetch-Site`, or authenticates through a trusted proxy
+identity. For a browser session that needs a CSRF token, use `GET /api/config`
+and send the returned `X-CSRF-Token` with the matching session cookie.
+
 ### Browser Session Authentication
 
 User sessions store the account's `user_id` and `user_session_version` at login.
@@ -545,7 +576,6 @@ in public mode. It cannot create the first administrator without authentication.
 ```http
 POST /api/users
 Authorization: Bearer <administrator-token>
-Origin: nogon://
 Content-Type: application/json
 
 {"username":"alice","password":"example-password","is_admin":false}
@@ -566,11 +596,6 @@ Success returns `201 Created` with the same account metadata as
 to that account's URL, including any configured base path. The response does not
 include the password or access token. An administrator can explicitly retrieve
 the generated token with `GET /api/users/{id}/token`.
-
-New clients can use `Origin: nogon://` with their administrator token, as shown
-above. The CLI retains `Origin: hister://` for older servers. Browser session
-requests follow the existing CSRF checks. Requests from a different origin must
-supply the session's `X-CSRF-Token`, available from `GET /api/config`.
 
 Errors use the same JSON `code` and `error` fields as the account read endpoints:
 
@@ -597,7 +622,6 @@ Read the account first, then send its current `revision` with at least one chang
 ```http
 PATCH /api/users/2
 Authorization: Bearer <administrator-token>
-Origin: nogon://
 Content-Type: application/json
 
 {"revision":1,"username":"alice-renamed","password":"replacement-password","is_admin":false,"regenerate_token":true}
@@ -655,7 +679,6 @@ can read another account's revision through `GET /api/users/{id}`.
 ```http
 POST /api/users/2/token
 Authorization: Bearer <current-user-token>
-Origin: nogon://
 Content-Type: application/json
 
 {"revision":1}
@@ -1103,16 +1126,18 @@ curl -s -X POST http://127.0.0.1:4433/mcp \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
   -H "Authorization: Bearer <your-access-token>" \
-  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
+  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"0"}}}'
 ```
 
-After a successful response, send the `initialized` notification. The server
-acknowledges it with `202 Accepted` and no body:
+Use the returned `protocolVersion` in the `MCP-Protocol-Version` header on
+subsequent requests. Send the `notifications/initialized` notification first.
+The server acknowledges it with `202 Accepted` and an empty body.
 
 ```bash
 curl -s -X POST http://127.0.0.1:4433/mcp \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2025-11-25" \
   -H "Authorization: Bearer <your-access-token>" \
   -d '{"jsonrpc":"2.0","method":"notifications/initialized"}'
 ```
@@ -1123,6 +1148,7 @@ curl -s -X POST http://127.0.0.1:4433/mcp \
 curl -s -X POST http://127.0.0.1:4433/mcp \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2025-11-25" \
   -H "Authorization: Bearer <your-access-token>" \
   -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 ```
@@ -1133,6 +1159,7 @@ curl -s -X POST http://127.0.0.1:4433/mcp \
 curl -s -X POST http://127.0.0.1:4433/mcp \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2025-11-25" \
   -H "Authorization: Bearer <your-access-token>" \
   -d '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search","arguments":{"query":"python async","limit":5}}}'
 ```
@@ -1151,6 +1178,7 @@ Include full text and language fields when testing optional result data:
 curl -s -X POST http://127.0.0.1:4433/mcp \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2025-11-25" \
   -H "Authorization: Bearer <your-access-token>" \
   -d '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"search","arguments":{"query":"python async","limit":5,"fields":["text","language"]}}}'
 ```
@@ -1161,6 +1189,7 @@ curl -s -X POST http://127.0.0.1:4433/mcp \
 curl -s -X POST http://127.0.0.1:4433/mcp \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2025-11-25" \
   -H "Authorization: Bearer <your-access-token>" \
   -d '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"get_preview","arguments":{"url":"https://example.com/article"}}}'
 ```
@@ -1185,6 +1214,7 @@ portions may split tags or entities and must be reassembled before rendering.
 curl -s -X POST http://127.0.0.1:4433/mcp \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2025-11-25" \
   -H "Authorization: Bearer <your-access-token>" \
   -d '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"get_history","arguments":{"mode":"indexed","limit":10}}}'
 ```
@@ -1195,6 +1225,7 @@ curl -s -X POST http://127.0.0.1:4433/mcp \
 curl -s -X POST http://127.0.0.1:4433/mcp \
   -H "Content-Type: application/json" \
   -H "Accept: application/json, text/event-stream" \
+  -H "MCP-Protocol-Version: 2025-11-25" \
   -H "Authorization: Bearer <your-access-token>" \
   -d '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"get_facets","arguments":{"query":"python","limit":5}}}'
 ```
@@ -1209,8 +1240,9 @@ content boundary in both structured content and the text fallback.
 
 ### Supported Methods
 
-The endpoint implements MCP specification version `2025-06-18` with these
-methods:
+The endpoint negotiates MCP protocol versions `2025-11-25` and `2025-06-18`.
+If a client requests another version during initialization, Nogon offers
+`2025-11-25`.
 
 | Method                      | Description                                                 |
 | --------------------------- | ----------------------------------------------------------- |

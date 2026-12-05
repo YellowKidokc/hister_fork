@@ -17,6 +17,12 @@ nogon
 
 This searches for "nogon" in the title, text content, URL, and domain of all indexed pages.
 
+## Pinned Searches
+
+Choose **Actions** → **Pin search** to keep a query with its filters and sort order. You can also use the pin button beside a recent search on the home page.
+
+Choose a query under **Pinned searches** to run it again, or use its unpin button to remove it. Pins are saved in this browser for the current Nogon instance and account.
+
 ## Quoted Phrases
 
 Use double quotes to search for exact phrases:
@@ -66,6 +72,7 @@ You can search within specific fields using the `field:value` syntax:
 - **title:** - Search in page titles only
 - **text:** - Search in page content only
 - **url:** - Search in URLs only (bare file paths without `://` are automatically resolved to absolute `file://` URLs)
+- **id:** Match the exact document ID from a search result, for example `id:"7:https://example.com/article"`. IDs are case sensitive. The characters `*` and `?` match themselves. Inside quotes, write `\"` for a quote and `\\` for a backslash.
 - **url_re:** Search URLs with a Go regular expression
 - **domain:** - Search in domain names only
 - **site:** Match a domain and its subdomains, ignoring letter case
