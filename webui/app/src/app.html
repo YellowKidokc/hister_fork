@@ -6,7 +6,36 @@
     <meta name="referrer" content="no-referrer" />
     <title>Nogon</title>
     <script>
-      const mode = localStorage.getItem('mode-watcher-mode');
+      // Theme and navigation code use Web Storage while their modules are loading.
+      // When the browser denies access, keep their state in this document only.
+      for (const name of ['localStorage', 'sessionStorage']) {
+        try {
+          window[name].getItem('hister-theme-preference');
+        } catch {
+          const items = new Map();
+          Object.defineProperty(window, name, {
+            configurable: true,
+            value: {
+              get length() {
+                return items.size;
+              },
+              key: (index) => Array.from(items.keys())[index] ?? null,
+              getItem: (key) => items.get(String(key)) ?? null,
+              setItem(key, value) {
+                items.set(String(key), String(value));
+              },
+              removeItem(key) {
+                items.delete(String(key));
+              },
+              clear: () => items.clear(),
+            },
+          });
+        }
+      }
+      // Paint the guest choice until the app knows the active account and instance defaults.
+      const mode =
+        localStorage.getItem('hister-theme-preference') ??
+        localStorage.getItem('mode-watcher-mode');
       const dark =
         mode === 'dark' ||
         (mode !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);

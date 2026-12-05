@@ -43,7 +43,7 @@ var ErrManagedRecovery = errors.New("managed configuration recovery failed; insp
 var ErrManagedConflict = errors.New("configuration sources changed; reload and read settings again")
 
 // ManagedWrite owns private staging files until Commit or Close. The runtime
-// owner must serialize it with reloads and keep requests paused during Commit.
+// owner must serialize it with reloads and only mark a revision saved after Commit.
 type ManagedWrite struct {
 	candidate     *Config
 	managed       map[string]any
@@ -341,7 +341,7 @@ func validateManagedNode(node *yaml.Node, typ reflect.Type, path string) error {
 		return nil
 	}
 	switch path {
-	case "app.directory", "app.log_file", "server.database", "server.proxy_auth_header", "indexer.pdf_parser.command", "indexer.pdf_parser.args":
+	case "app.directory", "app.log_file", "server.database", "server.proxy_auth_header", "indexer.pdf_parser.command", "indexer.pdf_parser.args", "indexer.pdf_parser.profiles":
 		return fmt.Errorf("%s is file managed", path)
 	}
 	if path == "crawler.backend_options" {

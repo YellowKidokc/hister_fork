@@ -71,6 +71,10 @@ test('settings schema definitions are checked by TypeScript', async () => {
   ).toBe('');
 });
 
+function notifications(page: Page) {
+  return page.getByRole('region', { name: /Notifications/ }).getByRole('listitem');
+}
+
 async function settingsAPI(page: Page, config: Record<string, unknown> = {}) {
   const publicConfig: Record<string, unknown> = { canConfigure: true, ...config };
   await mockAPI(page, { config: publicConfig });
@@ -78,6 +82,7 @@ async function settingsAPI(page: Page, config: Record<string, unknown> = {}) {
   const fields = [
     {
       path: 'app.title',
+      applies_without_reload: true,
       group: 'Appearance',
       label: 'Title',
       schema: { ...scalar, type: 'string', control: 'text' } satisfies SettingSchema,
@@ -85,6 +90,7 @@ async function settingsAPI(page: Page, config: Record<string, unknown> = {}) {
     },
     {
       path: 'app.subtitle',
+      applies_without_reload: true,
       group: 'Appearance',
       label: 'Subtitle',
       schema: { ...scalar, type: 'string', control: 'text' } satisfies SettingSchema,
@@ -100,25 +106,29 @@ async function settingsAPI(page: Page, config: Record<string, unknown> = {}) {
         control: 'number',
         min: 1,
         max: 10000,
+        unit: 'characters',
       } satisfies SettingSchema,
       default: 300,
     },
     {
       path: 'app.color_scheme',
+      applies_without_reload: true,
       group: 'Appearance',
-      label: 'Color scheme',
+      label: 'Default theme',
       schema: {
         ...scalar,
         type: 'string',
         control: 'select',
         choices: ['automatic', 'light', 'dark'],
+        choice_labels: { automatic: 'Use device theme', light: 'Light', dark: 'Dark' },
       } satisfies SettingSchema,
       default: 'automatic',
     },
     {
       path: 'app.show_suggestions',
+      applies_without_reload: true,
       group: 'Search behavior',
-      label: 'Show suggestions',
+      label: 'Show suggestions by default',
       schema: { ...scalar, type: 'boolean', control: 'switch' } satisfies SettingSchema,
       default: false,
     },
@@ -138,6 +148,7 @@ async function settingsAPI(page: Page, config: Record<string, unknown> = {}) {
     default: field.default,
     schema: field.schema,
     effect: 'runtime',
+    applies_without_reload: field.applies_without_reload,
     requires_confirmation: field.path === 'server.address',
     read_only_reason:
       field.path === 'server.address'
@@ -334,13 +345,159 @@ async function activateAccess(page: Page) {
   await page.getByRole('dialog').getByRole('button', { name: 'Confirm sensitive changes' }).click();
 }
 
+async function disableAuthenticationAPI(page: Page) {
+  const fixture = await pendingAccessAPI(page);
+  const { publicConfig } = fixture;
+  publicConfig.userId = 7;
+  await page.route('**/api/settings/apply', (route) => {
+    publicConfig.authMode = 'none';
+    delete publicConfig.userId;
+    return route.fallback();
+  });
+  await page.route('**/api/settings/cancel', (route) => {
+    publicConfig.authMode = 'user';
+    publicConfig.userId = 7;
+    return route.fallback();
+  });
+  return fixture;
+}
+
+function addAnonymousSearch(state: SettingsState, enabled = false) {
+  const label = 'Allow search without signing in';
+  state.fields.push({
+    path: 'app.public',
+    category: 'app',
+    label,
+    description: 'Visitors must sign in to search.',
+    enabled_description: 'Visitors can search shared documents and open their previews and files.',
+    available_when: {
+      any_of: ['app.user_handling', 'app.access_token', 'server.proxy_auth_header'],
+      message: 'Anyone who can reach this instance can search and make changes.',
+      reset_when_unavailable: true,
+    },
+    schema: { type: 'boolean', control: 'switch', sensitivity: 'none', collection: 'none' },
+    default: false,
+    effect: 'runtime',
+    requires_confirmation: true,
+  });
+  state.values.push({
+    path: 'app.public',
+    value: enabled,
+    editable: true,
+    secret_present: false,
+    source: { kind: enabled ? 'web' : 'default', locked: false, web_selected: enabled },
+  });
+  return label;
+}
+
+test('anonymous search follows unsaved credentials and explains who can search', async ({
+  page,
+}) => {
+  const { state, validations } = await accessSettingsAPI(page);
+  const label = addAnonymousSearch(state);
+  state.values.find((value) => value.path === 'app.user_handling')!.value = false;
+  state.fields.push({
+    path: 'app.access_token',
+    category: 'app',
+    label: 'Access token',
+    description: '',
+    schema: { type: 'string', control: 'secret', sensitivity: 'secret', collection: 'none' },
+    effect: 'runtime',
+    requires_confirmation: true,
+  });
+  state.values.push({
+    path: 'app.access_token',
+    editable: true,
+    secret_present: false,
+    source: { kind: 'default', locked: false, web_selected: false },
+  });
+  await page.goto('/settings');
+  const toggle = page.getByRole('switch', { name: label, exact: true });
+  await expect(
+    page.getByText('Anyone who can reach this instance can search and make changes.'),
+  ).toBeVisible();
+  await expect(toggle).toHaveCount(0);
+  const users = page.getByRole('switch', { name: 'User handling' });
+  await users.check();
+  await expect(toggle).toHaveAccessibleDescription('Visitors must sign in to search.');
+  await toggle.check();
+  await expect(toggle).toHaveAccessibleDescription(/open their previews and files/);
+  await users.uncheck();
+  await expect(toggle).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Save and apply' })).toBeDisabled();
+  await page
+    .getByRole('region', { name: 'Access token', exact: true })
+    .locator('input')
+    .fill('draft-token');
+  await expect(toggle).toBeChecked();
+  await page.getByRole('button', { name: 'Save and apply' }).click();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  expect(validations[0].edits).toEqual(
+    expect.arrayContaining([
+      {
+        path: 'app.access_token',
+        action: 'set',
+        value: { action: 'replace', value: 'draft-token' },
+      },
+      { path: 'app.public', action: 'set', value: true },
+    ]),
+  );
+});
+
+test('removing the last authentication method reviews the dependent reset and undo restores it', async ({
+  page,
+}) => {
+  const { state, validations } = await accessSettingsAPI(page);
+  const label = addAnonymousSearch(state, true);
+  await page.goto('/settings');
+  const toggle = page.getByRole('switch', { name: label, exact: true });
+  await expect(toggle).toBeChecked();
+  await page.getByRole('button', { name: 'Reset User handling' }).click();
+  await expect(toggle).toHaveCount(0);
+  await page.getByRole('button', { name: 'Save and apply' }).click();
+  const dialog = page.getByRole('dialog');
+  await expect(dialog).toContainText(label);
+  expect(validations[0].edits).toEqual([
+    { path: 'app.user_handling', action: 'reset' },
+    { path: 'app.public', action: 'reset' },
+  ]);
+  await dialog.getByRole('button', { name: 'Cancel' }).click();
+  await page.getByRole('button', { name: 'Undo User handling' }).click();
+  await expect(toggle).toBeChecked();
+  await expect(page.getByRole('button', { name: 'Save and apply' })).toBeDisabled();
+});
+
+test('a dependent reset updates other conditional settings regardless of display order', async ({
+  page,
+}) => {
+  const { state } = await settingsAPI(page);
+  state.fields.find((field) => field.path === 'app.subtitle')!.available_when = {
+    any_of: ['app.show_suggestions'],
+    message: 'Enable suggestions to edit the subtitle.',
+  };
+  state.fields.find((field) => field.path === 'app.show_suggestions')!.available_when = {
+    any_of: ['app.title'],
+    message: 'Enter a title to enable suggestions.',
+    reset_when_unavailable: true,
+  };
+  await page.goto('/settings');
+  const subtitle = page.getByRole('textbox', { name: 'Subtitle', exact: true });
+  await expect(subtitle).toBeVisible();
+  await page.getByRole('button', { name: 'Clear Title', exact: true }).click();
+  await expect(subtitle).toHaveCount(0);
+  await expect(page.getByText('Enable suggestions to edit the subtitle.')).toBeVisible();
+  await page.getByRole('button', { name: 'Undo Title', exact: true }).click();
+  await expect(subtitle).toBeVisible();
+});
+
 for (const operation of ['confirm', 'cancel'] as const) {
   test(`temporary access changes ${operation} only after activation`, async ({ page }) => {
-    const { completions } = await pendingAccessAPI(page);
+    const { completions } = await disableAuthenticationAPI(page);
     await activateAccess(page);
     await expect(page.getByRole('heading', { name: 'Confirm working access' })).toBeVisible();
     await expect(page.getByRole('timer')).toContainText(/1:\d\d|2:00/);
     await expect(page.getByText('Settings saved and applied.', { exact: true })).toHaveCount(0);
+    await expect(notifications(page)).toHaveCount(0);
     expect(completions).toEqual([]);
     const stored = await page.evaluate(() =>
       JSON.stringify({ ...localStorage, ...sessionStorage }),
@@ -356,6 +513,9 @@ for (const operation of ['confirm', 'cancel'] as const) {
     await expect(page.getByRole('status')).toHaveText(
       operation === 'confirm' ? 'Settings confirmed and saved.' : 'Previous settings restored.',
     );
+    await expect(notifications(page)).toHaveText(
+      operation === 'confirm' ? ['Saved access settings for this instance.'] : [],
+    );
     expect(completions).toEqual([
       {
         operation,
@@ -364,6 +524,25 @@ for (const operation of ['confirm', 'cancel'] as const) {
     ]);
   });
 }
+
+test('an account switch discards the previous administrator’s access confirmation', async ({
+  page,
+}) => {
+  const { publicConfig, completions } = await disableAuthenticationAPI(page);
+  await activateAccess(page);
+  const notice = page.getByText(
+    'Keep this page open until you confirm or restore the previous settings.',
+  );
+  await expect(notice).toBeVisible();
+  await expect(
+    page.getByRole('button', { name: 'Confirm working access', exact: true }),
+  ).toBeEnabled();
+  Object.assign(publicConfig, { authMode: 'user', userId: 8, username: 'bob' });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(notice).toHaveCount(0);
+  await expect(page.getByRole('heading', { name: 'Confirm working access' })).toBeVisible();
+  expect(completions).toEqual([]);
+});
 
 test('pending access navigation warns and staying preserves the private confirmation code', async ({
   page,
@@ -798,6 +977,7 @@ test('sensitive review includes effective Reset and Clear changes with hidden se
   page,
 }) => {
   const { state, validations, applications } = await accessSettingsAPI(page);
+  const label = addAnonymousSearch(state, true);
   state.fields.push({
     path: 'app.access_token',
     category: 'app',
@@ -816,7 +996,17 @@ test('sensitive review includes effective Reset and Clear changes with hidden se
   });
   await page.goto('/settings');
   await page.getByRole('button', { name: 'Reset User handling', exact: true }).click();
+  const anonymousSearch = page.getByRole('switch', { name: label, exact: true });
+  await expect(anonymousSearch).toBeChecked();
   await page.getByRole('button', { name: 'Clear Instance token', exact: true }).click();
+  await expect(anonymousSearch).toHaveCount(0);
+  const summary = page.getByRole('region', { name: 'Draft changes' });
+  await page.getByRole('button', { name: '3 unsaved changes' }).click();
+  await expect(summary.getByRole('listitem')).toHaveCount(3);
+  await expect(summary).toContainText('Use inherited value (Disabled)');
+  await expect(summary).toContainText('Empty value');
+  await expect(summary).not.toContainText('stored-token-reference');
+  expect(validations).toEqual([]);
   await page.getByRole('button', { name: 'Save and apply', exact: true }).click();
   const dialog = page.getByRole('dialog', { name: 'Review sensitive changes' });
   await expect(dialog).toContainText('Before: true');
@@ -828,6 +1018,7 @@ test('sensitive review includes effective Reset and Clear changes with hidden se
   expect(validations[0].edits).toEqual([
     { path: 'app.user_handling', action: 'reset' },
     { path: 'app.access_token', action: 'set', value: { action: 'clear' } },
+    { path: 'app.public', action: 'reset' },
   ]);
   expect(applications).toEqual([]);
   await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
@@ -835,6 +1026,9 @@ test('sensitive review includes effective Reset and Clear changes with hidden se
     .getByRole('region', { name: 'Instance token', exact: true })
     .locator('input[type="password"]')
     .fill('replacement-private-token');
+  await expect(anonymousSearch).toBeChecked();
+  await expect(summary).toContainText('New value');
+  await expect(summary).not.toContainText('replacement-private-token');
   await page.getByRole('button', { name: 'Save and apply', exact: true }).click();
   await expect(dialog).toContainText('Replacement value (hidden)');
   await expect(dialog).not.toContainText('replacement-private-token');
@@ -1136,6 +1330,13 @@ test('ordinary App and Server controls retain invalid drafts and respect reset a
   });
   await page.goto('/settings');
   const replacement = page.getByRole('textbox', { name: 'Search engine URL', exact: true });
+  await replacement.fill('https://user:private-draft@search.example/');
+  const count = page.getByRole('button', { name: '1 unsaved change', exact: true });
+  await count.click();
+  const summary = page.getByRole('region', { name: 'Draft changes' });
+  await expect(summary).toContainText('URL with credentials (hidden)');
+  await expect(summary).not.toContainText('private-draft');
+  await count.click();
   await replacement.fill('https://search.example/');
   await page.getByRole('button', { name: 'Save and apply', exact: true }).click();
   await expect(
@@ -1609,6 +1810,7 @@ async function extractionSettingsAPI(page: Page) {
     value: unknown;
     effect?: string;
     readOnly?: string;
+    requiresOption?: string;
   })[] = [
     {
       path: 'extractors.ytdlp.enable',
@@ -1618,9 +1820,22 @@ async function extractionSettingsAPI(page: Page) {
     },
     {
       path: 'extractors.ytdlp.options.timeout',
-      label: 'Timeout (seconds)',
-      schema: { ...ordinary, type: 'integer', control: 'number', min: 1 },
+      label: 'Timeout',
+      schema: { ...ordinary, type: 'integer', control: 'number', min: 1, unit: 'seconds' },
       value: 15,
+    },
+    {
+      path: 'extractors.ytdlp.options.fetch_subtitles',
+      label: 'Fetch subtitles',
+      schema: { ...ordinary, type: 'boolean', control: 'switch' },
+      value: false,
+    },
+    {
+      path: 'extractors.ytdlp.options.sub_language',
+      label: 'Subtitle language',
+      schema: { ...ordinary, type: 'string', control: 'text' },
+      value: 'auto',
+      requiresOption: 'extractors.ytdlp.options.fetch_subtitles',
     },
     {
       path: 'extractors.ytdlp.options.cookies_file',
@@ -1665,7 +1880,7 @@ async function extractionSettingsAPI(page: Page) {
     },
     {
       path: 'semantic_search.semantic_weight',
-      label: 'Semantic weight',
+      label: 'Default semantic weight',
       schema: { ...ordinary, type: 'number', control: 'number', min: 0, max: 1 },
       value: 0.4,
     },
@@ -1689,10 +1904,20 @@ async function extractionSettingsAPI(page: Page) {
     },
   ];
   for (const entry of definitions) {
+    const semanticTuning =
+      entry.path.startsWith('semantic_search.') &&
+      !['semantic_search.enable', 'semantic_search.embedding_endpoint'].includes(entry.path);
     state.fields.push({
       path: entry.path,
       label: entry.label,
       category: entry.path.split('.')[0],
+      group: entry.path.startsWith('extractors.') ? 'Ytdlp' : undefined,
+      ...(entry.path.startsWith('extractors.ytdlp.options.')
+        ? { available_when: { any_of: [entry.requiresOption ?? 'extractors.ytdlp.enable'] } }
+        : {}),
+      ...(semanticTuning
+        ? { group: 'Tuning', available_when: { any_of: ['semantic_search.enable'] } }
+        : {}),
       description: `${entry.label} description.`,
       default: entry.schema.sensitivity === 'none' ? entry.value : undefined,
       schema: entry.schema,
@@ -1714,6 +1939,109 @@ async function extractionSettingsAPI(page: Page) {
   }
   return state;
 }
+
+for (const parent of ['Enable Ytdlp', 'Fetch subtitles']) {
+  test(`turning off ${parent} hides subtitle language and preserves its saved value`, async ({
+    page,
+  }) => {
+    const state = await extractionSettingsAPI(page);
+    const values = new Map(state.values.map((value) => [value.path, value]));
+    const enabled = values.get('extractors.ytdlp.enable')!;
+    const subtitles = values.get('extractors.ytdlp.options.fetch_subtitles')!;
+    const language = values.get('extractors.ytdlp.options.sub_language')!;
+    enabled.value = subtitles.value = true;
+    language.value = 'hu';
+    language.source = { kind: 'web', locked: false, web_selected: true };
+    const changed = parent === 'Enable Ytdlp' ? enabled : subtitles;
+    let saved: SettingsDraft | undefined;
+    await page.route('**/api/settings/apply', (route) => {
+      saved = route.request().postDataJSON();
+      changed.value = false;
+      return route.fulfill({ json: { saved: true } });
+    });
+    await page.goto('/settings?tab=extractors');
+    const toggle = page.getByRole('switch', { name: parent, exact: true });
+    const input = page.getByRole('textbox', { name: 'Subtitle language', exact: true });
+    await expect(input).toHaveValue('hu');
+    await input.fill('de');
+    await toggle.uncheck();
+    await expect(page.getByRole('region', { name: 'Subtitle language', exact: true })).toHaveCount(
+      0,
+    );
+    await toggle.check();
+    await expect(input).toHaveValue('de');
+    await toggle.uncheck();
+    await page.getByRole('button', { name: 'Save and apply', exact: true }).click();
+    await expect(page.getByRole('status')).toHaveText('Settings saved and applied.');
+    expect(saved?.edits).toEqual([{ path: changed.path, action: 'set', value: false }]);
+    await toggle.check();
+    await expect(input).toHaveValue('hu');
+  });
+}
+
+test('opening settings or undoing a toggle keeps an already unavailable nested option intact', async ({
+  page,
+}) => {
+  const state = await extractionSettingsAPI(page);
+  state.values.find((field) => field.path === 'extractors.ytdlp.options.fetch_subtitles')!.value =
+    true;
+  const language = state.values.find(
+    (field) => field.path === 'extractors.ytdlp.options.sub_language',
+  )!;
+  language.value = 'hu';
+  language.source = { kind: 'web', locked: false, web_selected: true };
+  state.fields.find(
+    (field) => field.path === language.path,
+  )!.available_when!.reset_when_unavailable = true;
+  await page.goto('/settings?tab=extractors');
+  const toggle = page.getByRole('switch', { name: 'Enable Ytdlp', exact: true });
+  await expect(toggle).not.toBeChecked();
+  const save = page.getByRole('button', { name: 'Save and apply', exact: true });
+  await expect(save).toBeDisabled();
+  await toggle.check();
+  await expect(page.getByRole('textbox', { name: 'Subtitle language' })).toHaveValue('hu');
+  await toggle.uncheck();
+  await expect(save).toBeDisabled();
+});
+
+test('turning semantic search off hides tuning and saves only the switch', async ({ page }) => {
+  const state = await extractionSettingsAPI(page);
+  const enabled = state.values.find((entry) => entry.path === 'semantic_search.enable')!;
+  enabled.value = true;
+  const modelState = state.values.find(
+    (entry) => entry.path === 'semantic_search.embedding_model',
+  )!;
+  modelState.value = 'saved-model';
+  modelState.source = { kind: 'web', locked: false, web_selected: true };
+  let saved: SettingsDraft | undefined;
+  await page.route('**/api/settings/apply', (route) => {
+    saved = route.request().postDataJSON();
+    enabled.value = false;
+    return route.fulfill({ json: { saved: true } });
+  });
+  await page.goto('/settings?tab=semantic_search');
+  const toggle = page.getByRole('switch', { name: 'Semantic search', exact: true });
+  const model = page.getByRole('textbox', { name: 'Embedding model', exact: true });
+  await expect(model).toHaveValue('saved-model');
+  await model.fill('draft-model');
+  await page.getByRole('button', { name: 'Add header', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Name', exact: true }).fill('x-draft');
+  await toggle.uncheck();
+  await expect(page.getByRole('heading', { name: 'Tuning' })).toHaveCount(0);
+  await expect(page.getByRole('region', { name: 'Embedding model', exact: true })).toHaveCount(0);
+  await expect(
+    page.getByRole('region', { name: 'Embedding endpoint', exact: true }).locator('input'),
+  ).toBeEditable();
+  await toggle.check();
+  await expect(model).toHaveValue('draft-model');
+  await expect(page.getByRole('textbox', { name: 'Name', exact: true })).toHaveValue('x-draft');
+  await toggle.uncheck();
+  await page.getByRole('button', { name: 'Save and apply', exact: true }).click();
+  await expect(page.getByRole('status')).toHaveText('Settings saved and applied.');
+  expect(saved?.edits).toEqual([{ path: enabled.path, action: 'set', value: false }]);
+  await toggle.check();
+  await expect(model).toHaveValue('saved-model');
+});
 
 test('embedding endpoint is visible and saves and resets as an ordinary URL', async ({ page }) => {
   const state = await extractionSettingsAPI(page);
@@ -1739,6 +2067,7 @@ test('embedding endpoint is visible and saves and resets as an ordinary URL', as
   await input.fill('https://new.example/embeddings');
   await page.getByRole('button', { name: 'Save and apply', exact: true }).click();
   await expect(page.getByRole('status')).toHaveText('Settings saved and applied.');
+  await expect(notifications(page)).toHaveText(['Saved “Embedding endpoint” for this instance.']);
   expect(drafts[0].edits).toEqual([
     { path: value.path, action: 'set', value: 'https://new.example/embeddings' },
   ]);
@@ -1748,6 +2077,23 @@ test('embedding endpoint is visible and saves and resets as an ordinary URL', as
   await page.getByRole('button', { name: 'Save and apply', exact: true }).click();
   await expect(page.getByRole('status')).toHaveText('Settings saved and applied.');
   expect(drafts[1].edits).toEqual([{ path: value.path, action: 'reset' }]);
+  await expect(notifications(page)).toHaveText(['Saved “Embedding endpoint” for this instance.']);
+});
+
+test('only semantic settings changed on disk appear in the pending preview', async ({ page }) => {
+  const state = await extractionSettingsAPI(page);
+  state.values.find((entry) => entry.path === 'semantic_search.enable')!.value = true;
+  const pending = structuredClone(state.values);
+  pending.find((entry) => entry.path === 'semantic_search.embedding_model')!.value = 'file-model';
+  state.pending = { status: 'changed', values: pending };
+  await page.goto('/settings?tab=semantic_search');
+  await page.getByRole('switch', { name: 'Semantic search', exact: true }).uncheck();
+  await expect(
+    page.getByRole('region', { name: 'Pending Embedding model', exact: true }),
+  ).toContainText('file-model');
+  await expect(
+    page.getByRole('region', { name: 'Pending Embedding dimensions', exact: true }),
+  ).toHaveCount(0);
 });
 
 test('extractor and semantic controls share one draft with secrets and reindex guidance', async ({
@@ -1760,21 +2106,23 @@ test('extractor and semantic controls share one draft with secrets and reindex g
     await route.fulfill({ json: { saved: true } });
   });
   await page.goto('/settings?tab=extractors');
-  await expect(page.getByRole('switch', { name: 'Enable Ytdlp', exact: true })).not.toBeChecked();
-  await expect(
-    page.getByRole('spinbutton', { name: 'Timeout (seconds)', exact: true }),
-  ).toHaveValue('15');
+  const enable = page.getByRole('switch', { name: 'Enable Ytdlp', exact: true });
+  await expect(enable).not.toBeChecked();
+  await expect(page.getByRole('region', { name: 'Executable', exact: true })).toHaveCount(0);
+  await enable.check();
+  await expect(page.getByRole('spinbutton', { name: 'Timeout', exact: true })).toHaveValue('15');
   await expect(
     page
       .getByRole('region', { name: 'Executable', exact: true })
       .getByText('Read only', { exact: true }),
   ).toBeVisible();
-  await page.getByRole('spinbutton', { name: 'Timeout (seconds)', exact: true }).fill('10');
+  await page.getByRole('spinbutton', { name: 'Timeout', exact: true }).fill('10');
   await page
     .getByRole('region', { name: 'Cookies file', exact: true })
     .locator('input')
     .fill('private-cookies-path');
   await page.getByRole('tab', { name: 'Semantic search', exact: true }).click();
+  await page.getByRole('switch', { name: 'Semantic search', exact: true }).check();
   await expect(page.getByRole('region', { name: 'Embedding model', exact: true })).toContainText(
     'Reindex existing documents after changing this setting.',
   );
@@ -1783,7 +2131,7 @@ test('extractor and semantic controls share one draft with secrets and reindex g
   ).toBeVisible();
   await page.getByRole('textbox', { name: 'Embedding model', exact: true }).fill('small-model');
   await page.getByRole('spinbutton', { name: 'Embedding dimensions', exact: true }).fill('128');
-  await page.getByRole('spinbutton', { name: 'Semantic weight', exact: true }).fill('0.65');
+  await page.getByRole('spinbutton', { name: 'Default semantic weight', exact: true }).fill('0.65');
   await page
     .getByRole('combobox', { name: 'Embedding API key action', exact: true })
     .selectOption('replace');
@@ -1796,12 +2144,14 @@ test('extractor and semantic controls share one draft with secrets and reindex g
   await expect(page.getByRole('status')).toHaveText('Settings saved and applied.');
   expect(draft.edits).toEqual(
     expect.arrayContaining([
+      { path: 'extractors.ytdlp.enable', action: 'set', value: true },
       { path: 'extractors.ytdlp.options.timeout', action: 'set', value: 10 },
       {
         path: 'extractors.ytdlp.options.cookies_file',
         action: 'set',
         value: { action: 'replace', value: 'private-cookies-path' },
       },
+      { path: 'semantic_search.enable', action: 'set', value: true },
       { path: 'semantic_search.embedding_model', action: 'set', value: 'small-model' },
       { path: 'semantic_search.dimensions', action: 'set', value: 128 },
       { path: 'semantic_search.semantic_weight', action: 'set', value: 0.65 },
@@ -1815,7 +2165,7 @@ test('extractor and semantic controls share one draft with secrets and reindex g
       },
     ]),
   );
-  expect(draft.edits).toHaveLength(7);
+  expect(draft.edits).toHaveLength(9);
   expect(
     await page.evaluate(() => JSON.stringify({ ...localStorage, ...sessionStorage })),
   ).not.toContain('private-');
@@ -1848,14 +2198,16 @@ test('semantic validation retains drafts and respects locked extractor options',
     }),
   );
   await page.goto('/settings?tab=extractors');
-  await expect(
-    page.getByRole('spinbutton', { name: 'Timeout (seconds)', exact: true }),
-  ).toHaveCount(0);
+  await page.getByRole('switch', { name: 'Enable Ytdlp', exact: true }).check();
+  await expect(page.getByRole('spinbutton', { name: 'Timeout', exact: true })).toHaveCount(0);
   await expect(page.getByRole('switch', { name: 'Enable Ytdlp', exact: true })).toBeEnabled();
   await page.getByRole('tab', { name: 'Semantic search', exact: true }).click();
+  await page.getByRole('switch', { name: 'Semantic search', exact: true }).check();
   await page.getByRole('spinbutton', { name: 'Embedding dimensions', exact: true }).fill('0');
   await page.getByRole('button', { name: 'Save and apply', exact: true }).click();
-  await expect(page.getByText('Use positive embedding dimensions.')).toBeVisible();
+  await expect(
+    page.getByRole('tabpanel').getByText('Use positive embedding dimensions.'),
+  ).toBeVisible();
   await expect(
     page.getByRole('spinbutton', { name: 'Embedding dimensions', exact: true }),
   ).toHaveValue('0');
@@ -1903,7 +2255,9 @@ test('category badges count unsaved fields and clear after restoring, discarding
   await page.getByRole('button', { name: 'Undo Snippet length', exact: true }).click();
   await expect(app).toHaveText('App');
   await expect(appBadge).toHaveCount(0);
-  await page.getByRole('button', { name: 'Reset Show suggestions', exact: true }).click();
+  await page
+    .getByRole('button', { name: 'Reset Show suggestions by default', exact: true })
+    .click();
   await expect(appBadge.getByText('1', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Discard changes', exact: true }).click();
   await expect(app).toHaveText('App');
@@ -1957,6 +2311,90 @@ test('unsaved count tooltips open from badges without opening from category tabs
   await expect(tooltip).not.toBeVisible();
 });
 
+test('find a setting searches across categories and focuses the result without changing the draft', async ({
+  page,
+}) => {
+  await ordinarySettingsAPI(page);
+  await page.goto('/settings');
+  const title = page.getByRole('textbox', { name: 'Title', exact: true });
+  await title.fill('My unsaved title');
+  const search = page.getByRole('searchbox', { name: 'Find a setting' });
+  await expect(search).toBeVisible();
+  const results = page.getByRole('list', { name: 'Matching settings' });
+  for (const term of ['theme', 'color scheme', 'app.color_scheme']) {
+    await search.fill(term);
+    await expect(results.getByRole('link', { name: /Default theme/ })).toHaveAttribute(
+      'href',
+      /#setting-app\.color_scheme-row$/,
+    );
+  }
+  await search.fill('My unsaved title');
+  await expect(page.getByText('No matching settings.', { exact: true })).toBeVisible();
+  await search.fill('  DESTINATION  ');
+  await expect(results.getByRole('link', { name: /Search engine URL/ })).toBeVisible();
+  await search.fill('server.max_batch_body_size');
+  await expect(results.getByRole('link')).toHaveCount(1);
+  await search.fill('Maximum batch');
+  await search.press('Tab');
+  await expect(results.getByRole('link', { name: /Maximum batch size/ })).toBeFocused();
+  await page.keyboard.press('Enter');
+  await expect(page.getByRole('spinbutton', { name: 'Maximum batch size' })).toBeFocused();
+  await expect(results).toHaveCount(0);
+  await expect(page.getByRole('tabpanel')).toHaveAccessibleName('Server');
+  await page.getByRole('tab', { name: 'App', exact: true }).click();
+  await expect(title).toHaveValue('My unsaved title');
+  await expect(page.getByText('1 unsaved change', { exact: true })).toBeVisible();
+});
+
+test('find a setting explains hidden prerequisites and follows the current draft', async ({
+  page,
+}) => {
+  await extractionSettingsAPI(page);
+  await page.goto('/settings');
+  const search = page.getByRole('searchbox', { name: 'Find a setting' });
+  const results = page.getByRole('list', { name: 'Matching settings' });
+  await search.fill('sub_language');
+  await expect(results).toContainText('Subtitle language');
+  await expect(results).toContainText('Fetch subtitles');
+  await results.getByRole('link', { name: 'Enable Ytdlp', exact: true }).click();
+  const enabled = page.getByRole('switch', { name: 'Enable Ytdlp', exact: true });
+  await expect(enabled).toBeFocused();
+  await enabled.check();
+  await search.fill('sub_language');
+  await results.getByRole('link', { name: 'Fetch subtitles', exact: true }).click();
+  const subtitles = page.getByRole('switch', { name: 'Fetch subtitles', exact: true });
+  await expect(subtitles).toBeFocused();
+  await subtitles.check();
+  await search.fill('sub_language');
+  await results.getByRole('link', { name: /Subtitle language/ }).click();
+  await expect(page.getByRole('textbox', { name: 'Subtitle language' })).toBeFocused();
+  await expect(page.getByText('2 unsaved changes', { exact: true })).toBeVisible();
+});
+
+test('find a setting shows the required backend for nested options and focuses the selected property', async ({
+  page,
+}) => {
+  await crawlerSettingsAPI(page);
+  await page.goto('/settings');
+  const search = page.getByRole('searchbox', { name: 'Find a setting' });
+  const results = page.getByRole('list', { name: 'Matching settings' });
+  await search.fill('crawler.backend_options.host');
+  await expect(results).toContainText('Browser host');
+  await expect(results).toContainText('bidi');
+  await results.getByRole('link', { name: 'Crawler backend', exact: true }).click();
+  const backend = page.getByRole('combobox', { name: 'Crawler backend', exact: true });
+  await expect(backend).toBeFocused();
+  await backend.selectOption('bidi');
+  await search.fill('Browser host');
+  await results.getByRole('link', { name: /Browser host/ }).click();
+  await expect(page.getByRole('textbox', { name: 'Browser host', exact: true })).toBeFocused();
+  await search.fill('crawler.headers');
+  await results.getByRole('link', { name: /Crawler headers/ }).click();
+  await expect(page.getByRole('button', { name: 'Add header', exact: true })).toBeFocused();
+  await search.fill('authorization');
+  await expect(page.getByText('No matching settings.', { exact: true })).toBeVisible();
+});
+
 test('settings tab selection is restored after a reload', async ({ page }) => {
   await settingsAPI(page);
   await page.goto('/settings?source=bookmark#preferences');
@@ -1970,6 +2408,8 @@ test('settings tab selection is restored after a reload', async ({ page }) => {
     'true',
   );
   await expect(page.getByRole('tabpanel')).toHaveAccessibleName('Server');
+  await page.getByRole('tab', { name: 'App', exact: true }).click();
+  await expect(page).toHaveURL('/settings?source=bookmark#preferences');
 });
 
 test('settings tab URLs open directly and unknown tabs fall back to App', async ({ page }) => {
@@ -2040,12 +2480,12 @@ test('authorized navigation edits typed App fields and saves one draft across ta
   });
   await page.goto('/help');
   await page.getByRole('button', { name: 'Open navigation menu' }).click();
-  await page.getByRole('menuitem', { name: 'Settings', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
+  await page.getByRole('menuitem', { name: 'Instance settings', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'Instance settings', exact: true })).toBeVisible();
   await page.getByRole('textbox', { name: 'Title', exact: true }).fill('My archive');
   await page.getByRole('spinbutton', { name: 'Snippet length', exact: true }).fill('420');
-  await page.getByRole('combobox', { name: 'Color scheme', exact: true }).selectOption('dark');
-  await page.getByRole('switch', { name: 'Show suggestions', exact: true }).uncheck();
+  await page.getByRole('combobox', { name: 'Default theme', exact: true }).selectOption('dark');
+  await page.getByRole('switch', { name: 'Show suggestions by default', exact: true }).uncheck();
   await page.getByRole('tab', { name: 'Server', exact: true }).click();
   await page.getByRole('tab', { name: 'App', exact: true }).click();
   await expect(page.getByRole('textbox', { name: 'Title', exact: true })).toHaveValue('My archive');
@@ -2088,9 +2528,9 @@ test('settings rows align controls on desktop and stack them on mobile', async (
   const fields = [
     ['Title', 'textbox'],
     ['Subtitle', 'textbox'],
-    ['Color scheme', 'combobox'],
+    ['Default theme', 'combobox'],
     ['Snippet length', 'spinbutton'],
-    ['Show suggestions', 'switch'],
+    ['Show suggestions by default', 'switch'],
     ['Show history', 'switch'],
   ] as const;
   const boxes = [];
@@ -2110,7 +2550,9 @@ test('settings rows align controls on desktop and stack them on mobile', async (
       expect(controlBox.x).toBeGreaterThan(descriptionBox.x + descriptionBox.width);
       expect(Math.abs(controlBox.y - labelBox.y)).toBeLessThan(16);
     }
-    boxes.push(controlBox);
+    const rightmost =
+      role === 'spinbutton' ? row.getByText('characters', { exact: true }) : control;
+    boxes.push((await rightmost.boundingBox())!);
   }
   expect(boxes[0].width).toBeCloseTo(boxes[1].width, 0);
   expect(boxes[0].width).toBeCloseTo(boxes[2].width, 0);
@@ -2216,9 +2658,9 @@ test('fixed settings show readable values without editing controls and keep secr
   for (const [label, text] of [
     ['Title', 'Hister'],
     ['Subtitle', 'Empty'],
-    ['Snippet length', '0'],
-    ['Color scheme', 'automatic'],
-    ['Show suggestions', 'Disabled'],
+    ['Snippet length', '0 characters'],
+    ['Default theme', 'Use device theme'],
+    ['Show suggestions by default', 'Disabled'],
     ['Access token', 'Value stored (hidden)'],
     ['Optional token', 'No stored value'],
   ]) {
@@ -2262,6 +2704,44 @@ test('long descriptions and reference values fit within settings rows', async ({
   }
 });
 
+test('the save bar previews changes across categories and their service impact before saving', async ({
+  page,
+}) => {
+  const { validations, applications } = await accessSettingsAPI(page);
+  await page.goto('/settings');
+  await page.getByRole('textbox', { name: 'Title', exact: true }).fill('Workshop');
+  const count = page.getByRole('button', { name: /\d+ unsaved changes?$/ });
+  const summary = page.getByRole('region', { name: 'Draft changes' });
+  await expect(count).toHaveAttribute('aria-expanded', 'false');
+  await count.press('Enter');
+  await expect(count).toHaveAttribute('aria-expanded', 'true');
+  await expect(summary.getByRole('definition')).toHaveText(['Hister', 'Workshop']);
+  await expect(summary).toContainText('Service will stay available');
+
+  await page.getByRole('tab', { name: 'Server', exact: true }).click();
+  await page.getByRole('textbox', { name: 'Listen address', exact: true }).fill('localhost:5544');
+  await expect(count).toHaveText('2 unsaved changes');
+  await expect(summary.getByRole('definition')).toHaveText([
+    'Hister',
+    'Workshop',
+    '127.0.0.1:4433',
+    'localhost:5544',
+  ]);
+  await expect(summary).toContainText('Saving may briefly interrupt service');
+  await expect(page.getByRole('button', { name: 'Save and apply' })).toBeInViewport();
+  await page.getByRole('button', { name: 'Undo Listen address' }).click();
+  await expect(summary.getByRole('listitem')).toHaveCount(1);
+  await expect(summary).toContainText('Service will stay available');
+  await summary.getByRole('link', { name: 'Title', exact: true }).press('Enter');
+  await expect(page.getByRole('textbox', { name: 'Title', exact: true })).toBeFocused();
+  await count.press('Space');
+  await expect(summary).toBeHidden();
+  await page.getByRole('button', { name: 'Discard changes' }).click();
+  await expect(count).toHaveCount(0);
+  expect(validations).toEqual([]);
+  expect(applications).toEqual([]);
+});
+
 test('the save bar counts edited fields and discards the draft from any tab without saving', async ({
   page,
   isMobile,
@@ -2295,11 +2775,13 @@ test('the save bar counts edited fields and discards the draft from any tab with
   await expect(discard).toBeInViewport();
   await expect(save).toBeInViewport();
   await snippet.fill('420');
-  await page.getByRole('button', { name: 'Reset Show suggestions', exact: true }).click();
+  await page
+    .getByRole('button', { name: 'Reset Show suggestions by default', exact: true })
+    .click();
   await expect(page.getByText('3 unsaved changes', { exact: true })).toBeVisible();
   await expect(
     page
-      .getByRole('region', { name: 'Show suggestions', exact: true })
+      .getByRole('region', { name: 'Show suggestions by default', exact: true })
       .getByText('Unsaved', { exact: true }),
   ).toBeVisible();
   await page.getByRole('button', { name: 'Undo Title', exact: true }).click();
@@ -2322,7 +2804,9 @@ test('the save bar counts edited fields and discards the draft from any tab with
   await page.getByRole('tab', { name: 'App', exact: true }).click();
   await expect(title).toHaveValue('Hister');
   await expect(snippet).toHaveValue('300');
-  await expect(page.getByRole('switch', { name: 'Show suggestions', exact: true })).toBeChecked();
+  await expect(
+    page.getByRole('switch', { name: 'Show suggestions by default', exact: true }),
+  ).toBeChecked();
   await expect(page.getByText('Unsaved', { exact: true })).toHaveCount(0);
   expect(requests).toEqual(['GET /api/settings']);
   page.on('dialog', (dialog) => dialog.dismiss());
@@ -2375,13 +2859,16 @@ test('restoring typed values leaves only unrelated edits and explicit resets in 
   await page.getByRole('textbox', { name: 'Title', exact: true }).fill('Keep this draft');
   const subtitle = page.getByRole('textbox', { name: 'Subtitle', exact: true });
   const snippet = page.getByRole('spinbutton', { name: 'Snippet length', exact: true });
-  const color = page.getByRole('combobox', { name: 'Color scheme', exact: true });
-  const suggestions = page.getByRole('switch', { name: 'Show suggestions', exact: true });
+  const color = page.getByRole('combobox', { name: 'Default theme', exact: true });
+  const suggestions = page.getByRole('switch', {
+    name: 'Show suggestions by default',
+    exact: true,
+  });
   for (const [label, edit, restore] of [
     ['Subtitle', () => subtitle.fill('Temporary subtitle'), () => subtitle.fill('')],
     ['Snippet length', () => snippet.fill('420'), () => snippet.fill('0300')],
-    ['Color scheme', () => color.selectOption('dark'), () => color.selectOption('automatic')],
-    ['Show suggestions', () => suggestions.check(), () => suggestions.uncheck()],
+    ['Default theme', () => color.selectOption('dark'), () => color.selectOption('automatic')],
+    ['Show suggestions by default', () => suggestions.check(), () => suggestions.uncheck()],
   ] as const) {
     await test.step(`Restore ${label}`, async () => {
       await edit();
@@ -2392,7 +2879,9 @@ test('restoring typed values leaves only unrelated edits and explicit resets in 
     });
   }
   // A reset removes the stored selection even when its value already equals the default.
-  await page.getByRole('button', { name: 'Reset Show suggestions', exact: true }).click();
+  await page
+    .getByRole('button', { name: 'Reset Show suggestions by default', exact: true })
+    .click();
   await expect(page.getByText('2 unsaved changes', { exact: true })).toBeVisible();
   await page.getByRole('button', { name: 'Save and apply', exact: true }).click();
   await expect(page.getByRole('status')).toHaveText('Settings saved and applied.');
@@ -2434,6 +2923,7 @@ test('the draft cannot be discarded while saving and the count clears after succ
   await page.route('**/api/settings/apply', async (route) => {
     await applyGate;
     state.values[0].value = 'Saved draft';
+    state.values.find((field) => field.path === 'app.color_scheme')!.value = 'dark';
     applied = true;
     return route.fulfill({ json: { saved: true } });
   });
@@ -2444,15 +2934,17 @@ test('the draft cannot be discarded while saving and the count clears after succ
   const discard = page.getByRole('button', { name: 'Discard changes', exact: true });
   const status = page.getByRole('group', { name: 'Settings actions' }).getByRole('status');
   await title.fill('Saved draft');
+  const colorScheme = page.getByRole('combobox', { name: 'Default theme', exact: true });
+  await colorScheme.selectOption('dark');
   try {
     await save.click();
     await expect(status).toHaveText('Validating settings…');
     await expect(save).toBeDisabled();
     await expect(discard).toBeDisabled();
     await expect(title).toBeDisabled();
-    await expect(page.getByText('Unsaved', { exact: true })).toBeVisible();
+    await expect(page.getByText('Unsaved', { exact: true })).toHaveCount(2);
     finishValidation();
-    await expect(status).toHaveText('Applying settings. Service may be briefly interrupted…');
+    await expect(status).toHaveText('Applying settings…');
     await expect(status).toBeInViewport();
     await expect(save).toBeInViewport();
     await expect(discard).toBeInViewport();
@@ -2460,7 +2952,8 @@ test('the draft cannot be discarded while saving and the count clears after succ
     const discardBox = (await discard.boundingBox())!;
     expect(discardBox.y).toBe(saveBox.y);
     finishApply();
-    await expect(status).toHaveText('Reconnecting and reading active settings…');
+    await expect(status).toHaveText('Reading active settings…');
+    await expect(notifications(page)).toHaveCount(0);
     await expect(save).toBeDisabled();
     await expect(discard).toBeDisabled();
     await expect(status).toBeInViewport();
@@ -2470,9 +2963,11 @@ test('the draft cannot be discarded while saving and the count clears after succ
     finishRefresh();
   }
   await expect(status).toHaveText('Settings saved and applied.');
+  await expect(notifications(page)).toHaveText(['Saved 2 settings for this instance.']);
   await expect(status).toBeInViewport();
   await expect(page.getByRole('status')).toHaveCount(1);
   await expect(title).toHaveValue('Saved draft');
+  await expect(colorScheme).toHaveValue('dark');
   await expect(page.getByText('No unsaved changes', { exact: true })).toBeVisible();
   await expect(discard).toBeDisabled();
   await expect(page.getByText('Unsaved', { exact: true })).toHaveCount(0);
@@ -2515,10 +3010,10 @@ test('related settings are grouped while drafts and unrecognized fields remain a
     expect(rowBox.x + rowBox.width).toBeLessThanOrEqual(groupBox.x + groupBox.width);
   }
   await expect(
-    appearance.getByRole('combobox', { name: 'Color scheme', exact: true }),
+    appearance.getByRole('combobox', { name: 'Default theme', exact: true }),
   ).toBeVisible();
   await expect(
-    search.getByRole('switch', { name: 'Show suggestions', exact: true }),
+    search.getByRole('switch', { name: 'Show suggestions by default', exact: true }),
   ).toBeAttached();
   await expect(other.getByRole('textbox', { name: 'Future option', exact: true })).toHaveValue(
     'Available',
@@ -2583,6 +3078,35 @@ test('categories without defined groups keep all their fields visible', async ({
   );
 });
 
+test('operators can move between a bookmarked instance setting and their preferences', async ({
+  page,
+}) => {
+  await settingsAPI(page);
+  await page.goto('/settings?tab=server#setting-server.address-row');
+  await expect(page.getByRole('tab', { name: 'Server', exact: true })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
+  await expect(page.getByRole('heading', { name: 'Instance settings', exact: true })).toBeVisible();
+  const personal = page.getByRole('link', { name: 'My preferences', exact: true });
+  await expect(personal).toBeVisible();
+  await personal.click();
+  await expect(page).toHaveURL('/preferences');
+  await expect(page).toHaveTitle('My preferences | Nogon');
+  await page.getByRole('button', { name: 'Open navigation menu' }).click();
+  await expect(page.getByRole('menuitem', { name: 'My preferences', exact: true })).toHaveAttribute(
+    'aria-current',
+    'page',
+  );
+  await expect(
+    page.getByRole('menuitem', { name: 'Instance settings', exact: true }),
+  ).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('link', { name: 'Instance settings', exact: true }).click();
+  await expect(page).toHaveURL('/settings');
+  await expect(page.getByRole('heading', { name: 'Instance settings', exact: true })).toBeVisible();
+});
+
 test('nonadministrators cannot navigate to private settings or enter a login loop', async ({
   page,
 }) => {
@@ -2594,9 +3118,15 @@ test('nonadministrators cannot navigate to private settings or enter a login loo
   await page.goto('/settings');
   await expect(page.getByRole('alert')).toContainText('You do not have permission');
   await page.getByRole('button', { name: 'Open navigation menu' }).click();
-  await expect(page.getByRole('menuitem', { name: 'Settings', exact: true })).toHaveCount(0);
-  expect(privateReads).toBe(0);
+  await expect(page.getByRole('menuitem', { name: 'Instance settings', exact: true })).toHaveCount(
+    0,
+  );
   await expect(page).toHaveURL(/\/settings$/);
+  await page.getByRole('menuitem', { name: 'My preferences', exact: true }).click();
+  await expect(page).toHaveURL('/preferences');
+  await expect(page.getByRole('heading', { name: 'My preferences', exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: 'Instance settings', exact: true })).toHaveCount(0);
+  expect(privateReads).toBe(0);
 });
 
 test('source tooltips show explicit locks and overridden web selections on click', async ({
@@ -2631,7 +3161,7 @@ test('source tooltips show explicit locks and overridden web selections on click
   await expect(tooltip).toContainText('A stored web selection is overridden by this source.');
   await expect(info).toHaveAccessibleDescription(/Source: Environment/);
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth)).toBe(true);
-  await page.getByRole('heading', { name: 'Settings', exact: true }).click();
+  await page.getByRole('heading', { name: 'Instance settings', exact: true }).click();
   await expect(tooltip).not.toBeVisible();
   await expect(region.getByRole('textbox')).toHaveCount(0);
   await expect(region.getByText('Managed title', { exact: true })).toBeVisible();
@@ -2682,10 +3212,10 @@ test('source tooltips remain readable on hover and dismiss with Escape', async (
   await expect(tooltip).toBeVisible();
   await page.keyboard.press('Escape');
   await expect(tooltip).not.toBeVisible();
-  await page.getByRole('heading', { name: 'Settings', exact: true }).hover();
+  await page.getByRole('heading', { name: 'Instance settings', exact: true }).hover();
   await info.hover();
   await expect(tooltip).toBeVisible();
-  await page.getByRole('heading', { name: 'Settings', exact: true }).hover();
+  await page.getByRole('heading', { name: 'Instance settings', exact: true }).hover();
   await expect(tooltip).not.toBeVisible();
 });
 
@@ -2753,8 +3283,10 @@ test('reset removes a web selection while clear stores an explicit empty string'
   });
 });
 
-test('validation errors preserve the draft and clear when it is discarded', async ({ page }) => {
-  await settingsAPI(page);
+test('validation links focus the affected settings across tabs and preserve the draft', async ({
+  page,
+}) => {
+  await ordinarySettingsAPI(page);
   let applied = false;
   await page.route('**/api/settings/apply', (route) => {
     applied = true;
@@ -2767,6 +3299,11 @@ test('validation errors preserve the draft and clear when it is discarded', asyn
         code: 'invalid_settings',
         errors: [
           { path: 'app.snippet_length', code: 'invalid_value', message: 'Must be at least 1.' },
+          {
+            path: 'server.max_batch_body_size',
+            code: 'invalid_value',
+            message: 'Must be positive.',
+          },
         ],
       },
     }),
@@ -2775,9 +3312,24 @@ test('validation errors preserve the draft and clear when it is discarded', asyn
   await page.getByRole('textbox', { name: 'Title', exact: true }).fill('Keep this draft');
   await page.getByRole('spinbutton', { name: 'Snippet length', exact: true }).fill('0');
   await page.getByRole('tab', { name: 'Server', exact: true }).click();
+  const batchSize = page.getByRole('spinbutton', { name: 'Maximum batch size', exact: true });
+  await batchSize.fill('0');
   await page.getByRole('button', { name: 'Save and apply', exact: true }).click();
   await expect(page.getByRole('tab', { name: 'App (1 error)', exact: true })).toBeVisible();
-  await page.getByRole('tab', { name: 'App (1 error)', exact: true }).click();
+  const summary = page.getByRole('alert');
+  const batchError = summary.getByRole('link', { name: /Maximum batch size.*Must be positive/ });
+  await batchError.click();
+  await expect(batchSize).toBeFocused();
+  await batchSize.fill('2');
+  await expect(batchError).toHaveCount(0);
+  const snippetError = summary.getByRole('link', { name: /Snippet length.*Must be at least 1/ });
+  await snippetError.focus();
+  await snippetError.press('Enter');
+  await expect(page.getByRole('tab', { name: 'App (1 error)', exact: true })).toHaveAttribute(
+    'aria-selected',
+    'true',
+  );
+  await expect(page.getByRole('spinbutton', { name: 'Snippet length', exact: true })).toBeFocused();
   await expect(
     page.getByRole('spinbutton', { name: 'Snippet length', exact: true }),
   ).toHaveAttribute('aria-invalid', 'true');
@@ -3068,6 +3620,13 @@ test('stale revisions retain the draft and require conflict resolution after ref
   state.values[0].value = 'Another administrator';
   state.revision = 'revision-2';
   await page.getByRole('button', { name: 'Refresh settings', exact: true }).click();
+  await page.getByRole('button', { name: '1 unsaved change', exact: true }).click();
+  const summary = page.getByRole('region', { name: 'Draft changes' });
+  await expect(summary.getByRole('definition')).toHaveText([
+    'Another administrator',
+    'Keep this draft',
+  ]);
+  await expect(summary).toContainText('The active setting changed');
   await expect(page.getByRole('textbox', { name: 'Title', exact: true })).toHaveValue(
     'Keep this draft',
   );
@@ -3097,6 +3656,7 @@ test('a lost save response rereads active state without replaying the save', asy
   await page.getByRole('button', { name: 'Save and apply', exact: true }).click();
   await expect(page.getByRole('alert').filter({ hasText: 'response was lost' })).toBeVisible();
   await expect.poll(() => readsAfterSave).toBeGreaterThan(0);
+  await expect(notifications(page)).toHaveCount(0);
   expect(saves).toBe(1);
   await expect(page.getByRole('button', { name: 'Save and apply', exact: true })).toBeDisabled();
   await expect(page.getByRole('textbox', { name: 'Title', exact: true })).toHaveValue(
@@ -3363,6 +3923,16 @@ test('category navigation fits beside desktop settings and above mobile settings
   );
 });
 
+test('the header logo loads without the backend static file proxy', async ({ page }) => {
+  await settingsAPI(page);
+  await page.route('**/static/**', (route) => route.abort());
+  await page.goto('/settings');
+  const logo = page.getByRole('img', { name: 'Hister logo', exact: true });
+  await expect
+    .poll(() => logo.evaluate((img: HTMLImageElement) => img.naturalWidth))
+    .toBeGreaterThan(0);
+});
+
 test('leaving an unsaved draft through the home link warns only once', async ({ page }) => {
   await settingsAPI(page);
   await page.goto('/settings');
@@ -3377,7 +3947,7 @@ test('leaving an unsaved draft through the home link warns only once', async ({ 
   expect(warnings).toBe(1);
 });
 
-async function indexerSettingsAPI(page: Page) {
+async function indexerSettingsAPI(page: Page, userHandling = true) {
   const { state } = await settingsAPI(page);
   const text = {
     type: 'string',
@@ -3400,6 +3970,12 @@ async function indexerSettingsAPI(page: Page) {
   } satisfies SettingSchema;
   for (const field of [
     {
+      path: 'app.user_handling',
+      label: 'User handling',
+      schema: toggle,
+      default: false,
+    },
+    {
       path: 'indexer.languages',
       label: 'Languages',
       schema: {
@@ -3414,11 +3990,23 @@ async function indexerSettingsAPI(page: Page) {
       default: [],
     },
     {
+      path: 'indexer.pdf_parser.selected',
+      label: 'PDF parser',
+      schema: {
+        ...text,
+        control: 'select',
+        choices: ['builtin'],
+        choice_labels: { builtin: 'Built in' },
+      },
+      default: 'builtin',
+    },
+    {
       path: 'indexer.max_file_size_mb',
       label: 'Maximum file size',
       schema: {
         type: 'integer',
         control: 'number',
+        unit: 'MiB',
         collection: 'none',
         sensitivity: 'none',
         min: 1,
@@ -3446,7 +4034,12 @@ async function indexerSettingsAPI(page: Page) {
               schema: text,
             },
             { name: 'label', label: 'Label', schema: text },
-            { name: 'user', label: 'Owner', schema: text },
+            {
+              name: 'user',
+              label: 'Owner',
+              schema: text,
+              available_when: { any_of: ['app.user_handling'] },
+            },
             { name: 'filetypes', label: 'File types', schema: list },
             { name: 'patterns', label: 'Include patterns', schema: list },
             { name: 'excludes', label: 'Exclude patterns', schema: list },
@@ -3459,14 +4052,14 @@ async function indexerSettingsAPI(page: Page) {
   ] satisfies Pick<SettingField, 'path' | 'label' | 'schema' | 'default'>[]) {
     state.fields.push({
       ...field,
-      category: 'indexer',
+      category: field.path.split('.')[0],
       description: 'Indexer setting.',
       effect: 'reindex',
       requires_confirmation: false,
     });
     state.values.push({
       path: field.path,
-      value: field.default,
+      value: field.path === 'app.user_handling' ? userHandling : field.default,
       editable: true,
       secret_present: false,
       source: { kind: 'default', locked: false, web_selected: false },
@@ -3474,6 +4067,94 @@ async function indexerSettingsAPI(page: Page) {
   }
   return state;
 }
+
+test('PDF parser settings link to profile setup beside the reader choice', async ({ page }) => {
+  await indexerSettingsAPI(page);
+  await page.goto('/settings?tab=indexer');
+  const row = page.getByRole('region', { name: 'PDF parser', exact: true });
+  await expect(row.getByRole('combobox')).toHaveValue('builtin');
+  const guide = row.getByRole('link', { name: 'PDF parser profile setup example' });
+  await expect(guide).toBeVisible();
+  await expect(guide).toHaveAttribute(
+    'href',
+    'https://nogon.eu/docs/file-types#external-pdf-parser',
+  );
+});
+
+test('a directory owner follows the User handling draft without losing ownership', async ({
+  page,
+}) => {
+  const state = await indexerSettingsAPI(page);
+  const path = '/srv/notes';
+  state.values.find((field) => field.path === 'indexer.directories')!.value = [
+    { path, user: 'alice' },
+  ];
+  let draft: SettingsDraft | undefined;
+  await page.route('**/api/settings/validate', (route) => {
+    draft = route.request().postDataJSON();
+    return route.fulfill({
+      status: 422,
+      json: {
+        errors: [
+          {
+            path: 'indexer.directories',
+            code: 'invalid_value',
+            message: 'Directory 1: An owner requires multi user mode.',
+          },
+        ],
+      },
+    });
+  });
+  await page.goto('/settings?tab=indexer');
+  const row = page.getByRole('group', { name: 'Watched directories 1', exact: true });
+  const app = page.getByRole('tab', { name: 'App', exact: true });
+  const indexer = page.getByRole('tab', { name: 'Indexer', exact: true });
+  const users = page.getByRole('switch', { name: 'User handling', exact: true });
+  const owner = row.getByRole('textbox', { name: 'Owner', exact: true });
+  await expect(row).toContainText('Owner: alice');
+  await app.click();
+  await users.uncheck();
+  await indexer.click();
+  await expect(row).not.toContainText('alice');
+  await expect(row).not.toContainText('Everyone with search access');
+  await row.getByRole('button', { name: 'Edit' }).click();
+  await expect(owner).toHaveCount(0);
+  await row.getByRole('textbox', { name: 'Label', exact: true }).fill('notes');
+  await row.getByRole('button', { name: 'Done' }).click();
+  const ownerError = 'Directory 1: An owner requires multi user mode.';
+  await expect(page.getByRole('tabpanel').getByText(ownerError)).toBeVisible();
+  expect(draft?.edits).toContainEqual({
+    path: 'indexer.directories',
+    action: 'set',
+    value: [{ path, user: 'alice', label: 'notes' }],
+  });
+  await app.click();
+  await users.check();
+  await page.getByRole('link', { name: `Watched directories: ${ownerError}` }).click();
+  await expect(row.getByRole('textbox', { name: 'Path', exact: true })).toBeFocused();
+  await expect(owner).toHaveValue('alice');
+  await expect(row.getByRole('textbox', { name: 'Label', exact: true })).toHaveValue('notes');
+});
+
+test('single user mode hides ownership in new directory editors and locked directory details', async ({
+  page,
+}) => {
+  const state = await indexerSettingsAPI(page, false);
+  const directories = state.values.find((field) => field.path === 'indexer.directories')!;
+  await page.goto('/settings?tab=indexer');
+  const region = page.getByRole('region', { name: 'Watched directories', exact: true });
+  await region.getByRole('button', { name: 'Add directory' }).click();
+  await expect(region.getByRole('textbox', { name: 'Path', exact: true })).toBeVisible();
+  await expect(region.getByRole('textbox', { name: 'Owner', exact: true })).toHaveCount(0);
+  await region.getByRole('button', { name: 'Cancel', exact: true }).click();
+  directories.value = [{ path: '/srv/notes' }];
+  directories.editable = false;
+  Object.assign(directories.source, { kind: 'file', locked: true });
+  await page.reload();
+  await expect(region.getByRole('heading', { name: '/srv/notes' })).toBeVisible();
+  await expect(region.getByText('Owner', { exact: true })).toHaveCount(0);
+  await expect(region.getByText('Everyone with search access', { exact: true })).toHaveCount(0);
+});
 
 test('watched directory fields indicate which parameters are required or optional', async ({
   page,
@@ -3528,7 +4209,18 @@ test('Indexer controls save languages and structured directories in the shared d
   const languages = page.getByRole('listbox', { name: 'Languages', exact: true });
   await expect(languages.getByRole('option')).toHaveText(['English', 'Hungarian', 'German']);
   await languages.selectOption([{ label: 'English' }, { label: 'Hungarian' }]);
-  await page.getByRole('spinbutton', { name: 'Maximum file size', exact: true }).fill('8');
+  const size = page.getByRole('spinbutton', { name: 'Maximum file size', exact: true });
+  const unit = page
+    .getByRole('region', { name: 'Maximum file size' })
+    .getByText('MiB', { exact: true });
+  await expect(unit).toBeVisible();
+  await expect(size).toHaveAccessibleDescription(/MiB/);
+  const inputBox = (await size.boundingBox())!;
+  const unitBox = (await unit.boundingBox())!;
+  expect(unitBox.x).toBeGreaterThanOrEqual(inputBox.x + inputBox.width);
+  expect(unitBox.y + unitBox.height / 2).toBeGreaterThan(inputBox.y);
+  expect(unitBox.y + unitBox.height / 2).toBeLessThan(inputBox.y + inputBox.height);
+  await size.fill('8');
   await page.getByRole('button', { name: 'Add directory', exact: true }).click();
   const row = page.getByRole('group', { name: 'Watched directories 1', exact: true });
   await row.getByRole('textbox', { name: 'Path', exact: true }).fill('/srv/notes');
@@ -3788,7 +4480,10 @@ async function crawlerSettingsAPI(page: Page) {
     sensitivity: 'none',
     min: 0,
   } satisfies SettingSchema;
-  const fields: (Pick<SettingField, 'path' | 'label' | 'schema'> & { value: unknown })[] = [
+  const bidi = { any_of: ['crawler.backend'], values: ['bidi'] };
+  const fields: (Pick<SettingField, 'path' | 'label' | 'schema' | 'available_when'> & {
+    value: unknown;
+  })[] = [
     { path: 'crawler.timeout', label: 'Crawler timeout', schema: number, value: 5 },
     {
       path: 'crawler.backend',
@@ -3799,6 +4494,7 @@ async function crawlerSettingsAPI(page: Page) {
     {
       path: 'crawler.backend_options',
       label: 'Crawler backend options',
+      available_when: { any_of: ['crawler.backend'], values: ['chromedp', 'bidi'] },
       schema: {
         type: 'object',
         control: 'object',
@@ -3808,10 +4504,21 @@ async function crawlerSettingsAPI(page: Page) {
           {
             name: 'capture_delay',
             label: 'Capture delay',
-            schema: { ...number, type: 'number', max: 86400 },
+            schema: { ...number, type: 'number', max: 86400, unit: 'seconds' },
           },
-          { name: 'port', label: 'Browser port', schema: { ...number, min: 1, max: 65535 } },
-          { name: 'socket', label: 'Browser socket URL', schema: { ...secret, min_length: 1 } },
+          { name: 'host', label: 'Browser host', available_when: bidi, schema: text },
+          {
+            name: 'port',
+            label: 'Browser port',
+            available_when: bidi,
+            schema: { ...number, min: 1, max: 65535 },
+          },
+          {
+            name: 'socket',
+            label: 'Browser socket URL',
+            available_when: bidi,
+            schema: { ...secret, min_length: 1 },
+          },
         ],
       },
       value: {},
@@ -3965,6 +4672,10 @@ test('collection items switch between summaries and cancellable editors', async 
   await expect(cookie).toContainText('example.com');
   await cookie.getByRole('button', { name: 'Edit', exact: true }).click();
   await cookie.getByLabel('Name', { exact: true }).fill('changed');
+  const summary = page.getByRole('region', { name: 'Draft changes' });
+  await page.getByRole('button', { name: '1 unsaved change', exact: true }).click();
+  await expect(summary).toContainText('Unfinished item');
+  await expect(summary).not.toContainText('changed');
   await expect(crawlerBadge.getByText('1', { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Save and apply', exact: true })).toBeDisabled();
   await expect(page.getByRole('button', { name: 'Add header', exact: true })).toBeDisabled();
@@ -3988,6 +4699,11 @@ test('collection items switch between summaries and cancellable editors', async 
   await expect(cookie).toContainText('Unsaved');
   await expect(cookie).not.toContainText('private-cookie-draft');
   await expect(cookie).not.toContainText('cookie-reference');
+  await page.getByRole('button', { name: '1 unsaved change', exact: true }).click();
+  await expect(summary).toContainText('example.com');
+  await expect(summary).toContainText('New value');
+  await expect(summary).not.toContainText('private-cookie-draft');
+  await expect(summary).not.toContainText('cookie-reference');
   expect(applied).toHaveLength(0);
   await cookie.getByRole('button', { name: 'Edit', exact: true }).click();
   await cookie.getByLabel('Value replacement', { exact: true }).fill('cancelled-value');
@@ -4153,6 +4869,82 @@ test('finishing a collection item keeps unrelated validation errors available', 
   await expect(page.getByText('Choose a positive timeout.', { exact: true })).toBeVisible();
 });
 
+test('crawler backend selection shows applicable controls and preserves inactive settings', async ({
+  page,
+}) => {
+  const state = await crawlerSettingsAPI(page);
+  const socket = { action: 'keep', ref: 'socket-reference' };
+  const stored = { port: 9223, host: 'localhost', socket, capture_delay: 1 };
+  state.values.find((field) => field.path === 'crawler.backend_options')!.value = stored;
+  let saved: SettingsDraft | undefined;
+  await page.route('**/api/settings/apply', (route) => {
+    saved = route.request().postDataJSON();
+    return route.fulfill({ json: { saved: true } });
+  });
+  await page.goto('/settings?tab=crawler');
+  const backend = page.getByRole('combobox', { name: 'Crawler backend', exact: true });
+  const options = page.getByRole('region', { name: 'Crawler backend options', exact: true });
+  const delay = options.getByRole('spinbutton', { name: 'Capture delay' });
+  const port = options.getByRole('spinbutton', { name: 'Browser port' });
+  await expect(backend).toHaveValue('http');
+  await expect(options).toHaveCount(0);
+  await backend.selectOption('bidi');
+  await expect(options.getByRole('textbox', { name: 'Browser host' })).toHaveValue('localhost');
+  await expect(delay).toHaveAccessibleDescription(/seconds/);
+  await expect(port).not.toHaveAccessibleDescription(/seconds/);
+  await expect(port).toHaveValue('9223');
+  const action = options.getByLabel('Browser socket URL action', { exact: true });
+  await expect(action).toHaveValue('keep');
+  await action.selectOption('replace');
+  await options.getByLabel('Browser socket URL replacement').fill('ws://draft.example/session');
+  await port.fill('9444');
+  await backend.selectOption('chromedp');
+  await expect(delay).toHaveValue('1');
+  await expect(port).toHaveCount(0);
+  await expect(options.getByLabel('Browser host', { exact: true })).toHaveCount(0);
+  await expect(action).toHaveCount(0);
+  await delay.fill('0.25');
+  await backend.selectOption('bidi');
+  await expect(port).toHaveValue('9444');
+  await expect(options.getByLabel('Browser socket URL replacement')).toHaveValue(
+    'ws://draft.example/session',
+  );
+  await backend.selectOption('http');
+  await expect(page.getByRole('button', { name: 'Save and apply' })).toBeDisabled();
+  await backend.selectOption('chromedp');
+  await page.getByRole('button', { name: 'Save and apply' }).click();
+  await expect(page.getByRole('status')).toContainText('Settings saved and applied');
+  expect(saved?.edits).toHaveLength(2);
+  expect(saved?.edits).toEqual(
+    expect.arrayContaining([
+      { path: 'crawler.backend', action: 'set', value: 'chromedp' },
+      { path: 'crawler.backend_options', action: 'set', value: { ...stored, capture_delay: 0.25 } },
+    ]),
+  );
+});
+
+test('resetting Chrome options preserves saved BiDi connection settings', async ({ page }) => {
+  const state = await crawlerSettingsAPI(page);
+  state.values.find((field) => field.path === 'crawler.backend')!.value = 'chromedp';
+  const socket = { action: 'keep', ref: 'socket-reference' };
+  state.values.find((field) => field.path === 'crawler.backend_options')!.value = {
+    capture_delay: 2,
+    socket,
+  };
+  let saved: SettingsDraft | undefined;
+  await page.route('**/api/settings/apply', (route) => {
+    saved = route.request().postDataJSON();
+    return route.fulfill({ json: { saved: true } });
+  });
+  await page.goto('/settings?tab=crawler');
+  await page.getByRole('button', { name: 'Reset Crawler backend options' }).click();
+  await page.getByRole('button', { name: 'Save and apply' }).click();
+  await expect(page.getByRole('status')).toContainText('Settings saved and applied');
+  expect(saved?.edits).toEqual([
+    { path: 'crawler.backend_options', action: 'set', value: { socket } },
+  ]);
+});
+
 test('crawler controls preserve secret rows and submit one typed draft', async ({ page }) => {
   await crawlerSettingsAPI(page);
   let draft: any;
@@ -4274,6 +5066,10 @@ test('crawler source locks disable complete collections', async ({ page }) => {
   await expect(page.getByRole('combobox', { name: 'Crawler backend', exact: true })).toHaveValue(
     'http',
   );
+  await page.getByRole('combobox', { name: 'Crawler backend', exact: true }).selectOption('bidi');
+  await expect(
+    page.getByRole('region', { name: 'Crawler backend options', exact: true }),
+  ).toBeVisible();
   await expect(page.getByRole('button', { name: 'Add header', exact: true })).toHaveCount(0);
   await expect(
     page.getByRole('button', { name: 'Clear Crawler headers', exact: true }),
@@ -4284,7 +5080,8 @@ test('crawler source locks disable complete collections', async ({ page }) => {
 test('crawler optional socket accepts a new value and can remove its selection', async ({
   page,
 }) => {
-  await crawlerSettingsAPI(page);
+  const state = await crawlerSettingsAPI(page);
+  state.values.find((field) => field.path === 'crawler.backend')!.value = 'bidi';
   await page.goto('/settings?tab=crawler');
   const value = page.getByLabel('Browser socket URL', { exact: true });
   await expect(value).toHaveAttribute('type', 'password');

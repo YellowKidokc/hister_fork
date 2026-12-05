@@ -34,7 +34,9 @@ async function signIn(page: Page, mode: 'token' | 'user', password = 'correct') 
 }
 
 for (const mode of ['token', 'user'] as const) {
-  test(`${mode} login protects settings discovery and returns to Settings`, async ({ page }) => {
+  test(`${mode} login protects settings discovery and returns to Instance settings`, async ({
+    page,
+  }) => {
     const config = await mockLogin(page, mode, true);
     let anonymousReads = 0;
     page.on('request', (request) => {
@@ -48,7 +50,9 @@ for (const mode of ['token', 'user'] as const) {
     expect(anonymousReads).toBe(0);
     await signIn(page, mode);
     await expect(page).toHaveURL('http://127.0.0.1:4174/settings');
-    await expect(page.getByRole('heading', { name: 'Settings', exact: true })).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: 'Instance settings', exact: true }),
+    ).toBeVisible();
   });
 
   test(`${mode} login returns to a protected preview after a failed attempt`, async ({ page }) => {
@@ -157,6 +161,7 @@ test('token mode does not send the unavailable profile page through a login loop
 
 for (const [target, expected] of [
   ['/hister/settings#server', '/hister/settings#server'],
+  ['/hister/preferences?source=bookmark#search', '/hister/preferences?source=bookmark#search'],
   ['/hister/preview?id=article#saved-section', '/hister/preview?id=article#saved-section'],
   ['/preview', '/hister/'],
   ['/hister-other/preview', '/hister/'],
@@ -227,6 +232,31 @@ test('profile token rotation uses the account ID and updates its revision', asyn
   await expect(page.getByText('new-token-2', { exact: true })).toBeVisible();
   await expect(page.getByText('new-token-1', { exact: true })).toHaveCount(0);
   expect(revisions).toEqual([4, 5]);
+});
+
+test('switching accounts clears the generated token and loads the current profile', async ({
+  page,
+}) => {
+  const config = { authMode: 'user', authenticated: true, userId: 7, username: 'alice' };
+  await mockAPI(page, { config });
+  await page.route('**/api/profile', (route) =>
+    route.fulfill({ json: { user_id: config.userId, username: config.username, revision: 1 } }),
+  );
+  await page.route('**/api/preferences', (route) =>
+    route.fulfill({ json: { user_id: config.userId, revision: '1', overrides: {} } }),
+  );
+  await page.route('**/api/users/7/token', (route) =>
+    route.fulfill({ json: { token: 'sample-token', revision: 2 } }),
+  );
+  await page.goto('/profile');
+  await confirmTokenRotation(page);
+  await expect(page.getByText('sample-token', { exact: true })).toBeVisible();
+  Object.assign(config, { userId: 8, username: 'bob' });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  const profile = page.getByRole('main');
+  await expect(profile.getByText('bob', { exact: true })).toBeVisible();
+  await expect(profile.getByText('sample-token', { exact: true })).toHaveCount(0);
+  await expect(profile.getByRole('button', { name: 'Copy token' })).toHaveCount(0);
 });
 
 test('profile token rotation requires a reload after an account conflict', async ({ page }) => {

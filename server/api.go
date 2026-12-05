@@ -36,11 +36,15 @@ type EndpointArg struct {
 // JSONSchemaField represents a single field in a JSON request body schema.
 // Fields may be nested to describe object and array element types.
 type JSONSchemaField struct {
-	Name        string             `json:"name"`
-	Type        string             `json:"type"`
-	Required    bool               `json:"required"`
-	Description string             `json:"description"`
-	Fields      []*JSONSchemaField `json:"fields,omitempty"`
+	Name             string             `json:"name"`
+	Type             string             `json:"type"`
+	Required         bool               `json:"required"`
+	Description      string             `json:"description"`
+	Enum             []string           `json:"enum,omitempty"`
+	Minimum          *float64           `json:"minimum,omitempty"`
+	ExclusiveMinimum *float64           `json:"exclusiveMinimum,omitempty"`
+	Maximum          *float64           `json:"maximum,omitempty"`
+	Fields           []*JSONSchemaField `json:"fields,omitempty"`
 }
 
 // Endpoint represents an API endpoint definition.
@@ -842,7 +846,7 @@ func init() {
 			Method:       POST,
 			CSRFRequired: true,
 			Handler:      serveDelete,
-			Description:  "Delete documents matching a search query. Non-admin users are restricted to their own documents.",
+			Description:  "Delete documents matching a search query. Use the id filter to delete a single search result by its exact document ID. Non-admin users are restricted to their own documents.",
 			JSONSchema: []*JSONSchemaField{
 				{
 					Name:        "query",
@@ -1339,6 +1343,27 @@ func init() {
 			CSRFRequired: true,
 			Handler:      serveLogout,
 			Description:  "Destroy the current session",
+		},
+		{
+			Name:        "Personal preferences",
+			Path:        "/api/preferences",
+			Method:      GET,
+			NoStore:     true,
+			Handler:     servePreferences,
+			Description: "Return the current account's user_id, opaque revision and explicit preference overrides. An omitted preference inherits its default.",
+		},
+		{
+			Name:         "Update personal preferences",
+			Path:         "/api/preferences",
+			Method:       PATCH,
+			NoStore:      true,
+			CSRFRequired: true,
+			Handler:      servePreferences,
+			Description:  "Apply changes to the current account and return the saved snapshot. A stale revision or account change returns 409.",
+			JSONSchema: []*JSONSchemaField{
+				{Name: "revision", Type: "string", Required: true, Description: "Opaque revision from a current preferences snapshot."},
+				{Name: "changes", Type: "object", Required: true, Fields: preferenceFields, Description: "Explicit values to save. Use null to restore a default and omit a field to keep its current value."},
+			},
 		},
 		{
 			Name:         "Profile",

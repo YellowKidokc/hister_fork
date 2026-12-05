@@ -7,11 +7,17 @@
   import SettingsInput from '../options/SettingsInput.svelte';
   import * as Tooltip from '@nogon/components/ui/tooltip';
   import { SkipRuleActions, buildUrlSkipPattern, buildDomainSkipPattern } from '@nogon/components';
-  import { Settings, Sun, Moon, Save, Info, Check } from '@lucide/svelte';
+  import { Settings, Sun, Moon, Info, TriangleAlert } from '@lucide/svelte';
   import { slide } from 'svelte/transition';
   import { ModeWatcher, toggleMode, mode } from 'mode-watcher';
   import { fetchAPI, syncServerCookies } from '../modules/network';
-  import { DEFAULT_SERVER_URL } from '../modules/settings';
+  import {
+    createProfileSettings,
+    DEFAULT_SERVER_URL,
+    ensureDefaultServerURL,
+    profileMessages,
+    saveConnection,
+  } from '../modules/settings';
   import { getTabPageURL } from '../modules/tabs';
 
   let url = $state(DEFAULT_SERVER_URL);
@@ -19,8 +25,7 @@
   let customHeaders: { name: string; value: string }[] = $state([]);
   let indexingEnabled = $state(true);
   let showIndexedBadge = $state(false);
-  let submitPublicDocuments = $state(false);
-  let profileUserID = $state(0);
+  const profile = createProfileSettings();
   let message = $state('');
   let messageType: 'success' | 'error' | 'info' = $state('success');
   let showSettings = $state(false);
@@ -51,59 +56,27 @@
   let visualArchivesEnabled = $state(false);
   let capturingArchive = $state(false);
 
-  let authCheckPassed = $state<boolean | null>(null);
-
-  function isAuthenticated(userID: number): boolean {
-    return userID > 0;
-  }
-
-  function setProfileUserID(userID: number) {
-    profileUserID = userID;
-    chrome.storage.local.set({ histerProfileUserID: userID });
-    if (!isAuthenticated(userID) && submitPublicDocuments) {
-      submitPublicDocuments = false;
-      chrome.storage.local.set({ submitPublicDocuments: false });
+  // Offer visual archives only when the connected server allows them.
+  $effect(() => {
+    if ($profile?.status !== 'connected') {
+      visualArchivesEnabled = false;
+      return;
     }
-  }
-
-  function checkAuth(serverURL: string, token = accessToken): Promise<boolean> {
-    let authURL = serverURL;
-    if (!authURL.endsWith('/')) {
-      authURL += '/';
-    }
-    return fetchAPI(authURL + 'api/profile', { customHeaders, accessToken: token })
-      .then(async (r) => {
-        if (!r.ok) {
-          authCheckPassed = false;
-          setProfileUserID(0);
-          return false;
-        }
-        try {
-          const profile = await r.json();
-          setProfileUserID(Number(profile?.user_id ?? 0));
-        } catch (_) {
-          setProfileUserID(0);
-        }
-        authCheckPassed = true;
-        visualArchivesEnabled = false;
-        try {
-          const config = await fetchAPI(authURL + 'api/config', {
-            customHeaders,
-            accessToken: token,
-          });
-          if (config.ok)
-            visualArchivesEnabled = (await config.json()).visualArchivesEnabled === true;
-        } catch {
-          // The rest of the popup remains available if config cannot be read.
-        }
-        return authCheckPassed;
+    const base = url.endsWith('/') ? url : url + '/';
+    let cancelled = false;
+    fetchAPI(base + 'api/config', { customHeaders, accessToken })
+      .then(async (response) => {
+        const enabled = response.ok && (await response.json()).visualArchivesEnabled === true;
+        if (!cancelled) visualArchivesEnabled = enabled;
       })
       .catch(() => {
-        authCheckPassed = false;
-        setProfileUserID(0);
-        return false;
+        // The rest of the popup remains available if config cannot be read.
+        if (!cancelled) visualArchivesEnabled = false;
       });
-  }
+    return () => {
+      cancelled = true;
+    };
+  });
 
   chrome.storage.local.get(
     [
@@ -113,8 +86,6 @@
       'indexingEnabled',
       'histerLabel',
       'showIndexedBadge',
-      'submitPublicDocuments',
-      'histerProfileUserID',
     ],
     (data) => {
       if (!data['histerURL']) {
@@ -125,11 +96,9 @@
       customHeaders = Array.isArray(data['histerCustomHeaders']) ? data['histerCustomHeaders'] : [];
       indexingEnabled = data['indexingEnabled'] !== false;
       showIndexedBadge = data['showIndexedBadge'] === true;
-      submitPublicDocuments = data['submitPublicDocuments'] === true;
-      profileUserID = Number(data['histerProfileUserID'] ?? 0);
       pageLabel = data['histerLabel'] || '';
 
-      checkAuth(url);
+      void profile.check();
 
       chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
         if (!tabs?.length) return;
@@ -143,7 +112,6 @@
         if (currentTabURL) {
           sourceTabURL = currentTabURL;
           tabURL = await getTabPageURL(tab.id!, currentTabURL);
-          checkTabSkipRule(tabURL);
           chrome.runtime.sendMessage(
             { action: 'getTabState', tabId: tab.id, url: currentTabURL },
             (resp) => {
@@ -156,6 +124,10 @@
       });
     },
   );
+
+  $effect(() => {
+    if ($profile?.status === 'connected' && tabURL) void checkTabSkipRule(tabURL);
+  });
 
   async function handleAddSkipRule(type: 'url' | 'domain', deleteMatches: boolean) {
     const pattern = type === 'url' ? buildUrlSkipPattern(tabURL) : buildDomainSkipPattern(tabURL);
@@ -194,36 +166,41 @@
   async function save(e: Event) {
     e.preventDefault();
 
-    let verifyURL = url;
-    if (!verifyURL.endsWith('/')) {
-      verifyURL += '/';
-    }
-
+    const serverURL = url;
+    const verifyURL = serverURL.endsWith('/') ? serverURL : serverURL + '/';
+    const headersToSave = $state.snapshot(customHeaders);
     const tokenToSave = accessToken.trim();
+    const response = await fetchAPI(verifyURL + 'api/config', {
+      customHeaders: headersToSave,
+      accessToken: tokenToSave,
+    }).catch(() => null);
+    if (!response) {
+      setErrorMessage('Server unreachable. Check the server URL and try again.');
+      return;
+    }
+    if (response.status === 401 || response.status === 403) {
+      setErrorMessage(
+        tokenToSave
+          ? 'The access token was rejected.'
+          : 'Authentication required. Sign in to Nogon and try again.',
+      );
+      return;
+    }
+    if (response.status !== 200) {
+      setErrorMessage(`Server returned status ${response.status}`);
+      return;
+    }
     try {
-      const response = await fetchAPI(verifyURL + 'api/config', {
-        customHeaders,
-        accessToken: tokenToSave,
-      });
-      if (response.status !== 200) {
-        setErrorMessage(`Server returned status ${response.status}`);
-        return;
-      }
-      try {
-        await response.json();
-      } catch (_) {
-        setErrorMessage('Server response is not valid JSON - probably invalid server URL.');
-        return;
-      }
-      await chrome.storage.local.set({
-        histerURL: url,
-        histerToken: tokenToSave,
-        histerCustomHeaders: $state.snapshot(customHeaders),
-        submitPublicDocuments: isAuthenticated(profileUserID) && submitPublicDocuments,
-      });
+      await response.json();
+    } catch {
+      setErrorMessage('The server returned an invalid response. Check the server URL.');
+      return;
+    }
+    try {
+      await saveConnection(serverURL, tokenToSave, headersToSave);
       accessToken = tokenToSave;
-      const authenticated = await checkAuth(url, tokenToSave);
-      if (tokenToSave && !authenticated) {
+      const status = await profile.check();
+      if (tokenToSave && status === 'rejected') {
         setErrorMessage('Settings saved, but the access token was rejected.');
       } else {
         setSuccessMessage('Settings saved');
@@ -248,28 +225,19 @@
     chrome.storage.local.set({ showIndexedBadge: showIndexedBadge });
   }
 
-  function toggleSubmitPublicDocuments() {
-    chrome.storage.local.set({
-      submitPublicDocuments: isAuthenticated(profileUserID) && submitPublicDocuments,
-    });
-  }
-
   async function authenticate() {
-    let authURL = url;
-    if (!authURL.endsWith('/')) {
-      authURL += '/';
-    }
     try {
-      const cookieHeader = await syncServerCookies(authURL);
+      const cookieHeader = await syncServerCookies(await ensureDefaultServerURL());
       if (!cookieHeader) {
         setErrorMessage(
           'No cookies found for server URL. Make sure you are logged in to the Nogon web app.',
         );
         return;
       }
-      if (await checkAuth(url)) {
+      const status = await profile.check();
+      if (status === 'connected') {
         setSuccessMessage('Authentication successful');
-      } else {
+      } else if (status === 'rejected') {
         setErrorMessage('Authentication failed. Make sure you are logged in to the Nogon web app.');
       }
     } catch (error) {
@@ -337,10 +305,9 @@
     });
   }
 
-  function saveLabel() {
+  function saveDefaultLabel() {
     chrome.storage.local.set({ histerLabel: pageLabel }, () => {
-      setSuccessMessage('Label saved');
-      //reindex();
+      setSuccessMessage('Default label saved');
     });
   }
 
@@ -382,8 +349,9 @@
         chrome.tabs.create({ url });
       }}
       class="font-outfit cursor-pointer text-lg font-black tracking-widest text-white uppercase hover:underline"
-      >Nogon</a
     >
+      Nogon
+    </a>
     <div class="flex items-center gap-2">
       <button
         onclick={toggleSettings}
@@ -394,6 +362,51 @@
       </button>
     </div>
   </div>
+
+  {#if !$profile}
+    <p
+      role="status"
+      class="border-brutal-border text-text-brand-muted border-b-[3px] px-5 py-3 text-sm"
+    >
+      Checking connection…
+    </p>
+  {:else if $profile.status !== 'connected'}
+    <div class="bg-nogon-rose/15 border-brutal-border space-y-3 border-b-[3px] px-5 py-3">
+      <div class="flex items-center justify-between gap-3">
+        <p
+          role="alert"
+          class="font-outfit text-text-brand flex items-center gap-2 text-sm font-bold"
+        >
+          <TriangleAlert class="text-nogon-rose size-5 shrink-0" aria-hidden="true" />
+          {profileMessages[$profile.status]}
+        </p>
+        {#if $profile.status !== 'rejected'}
+          <Button variant="outline" size="sm" onclick={() => profile.check()}>Retry</Button>
+        {/if}
+      </div>
+      {#if $profile.status === 'rejected' && !showSettings}
+        <Button
+          variant="outline"
+          onclick={authenticate}
+          class="border-brutal-border font-outfit hover:border-nogon-indigo h-9 w-full border-[3px] text-sm font-bold tracking-wide transition-all hover:shadow-[3px_3px_0_var(--brutal-shadow)]"
+        >
+          Authenticate with Browser Session
+        </Button>
+      {/if}
+    </div>
+  {/if}
+
+  {#if message && messageType === 'error'}
+    {#key messageKey}
+      <p
+        role="alert"
+        class="border-nogon-rose bg-nogon-rose/15 text-text-brand mx-5 my-3 border-l-4 px-3 py-2 text-sm font-semibold"
+        {@attach (element) => element.scrollIntoView({ block: 'nearest' })}
+      >
+        {message}
+      </p>
+    {/key}
+  {/if}
 
   {#if showSettings}
     <!-- Settings View -->
@@ -418,54 +431,55 @@
           >
             Save
           </Button>
+        </form>
 
+        <div class="flex items-center justify-between">
+          <Label
+            for="show-indexed-badge"
+            class="font-outfit text-text-brand cursor-pointer text-sm font-bold"
+          >
+            Show indicator for indexed pages
+          </Label>
+          <Switch
+            id="show-indexed-badge"
+            bind:checked={showIndexedBadge}
+            onCheckedChange={toggleShowIndexedBadge}
+          />
+        </div>
+
+        {#if $profile?.status === 'connected' && $profile.userID > 0}
           <div class="flex items-center justify-between">
             <Label
-              for="show-indexed-badge"
+              for="submit-public-documents"
               class="font-outfit text-text-brand cursor-pointer text-sm font-bold"
             >
-              Show indicator for indexed pages
+              Submit as public documents
             </Label>
             <Switch
-              id="show-indexed-badge"
-              bind:checked={showIndexedBadge}
-              onCheckedChange={toggleShowIndexedBadge}
+              id="submit-public-documents"
+              checked={$profile.submitPublicDocuments}
+              onCheckedChange={profile.setPublicDocuments}
             />
           </div>
+        {/if}
 
-          {#if isAuthenticated(profileUserID)}
-            <div class="flex items-center justify-between">
-              <Label
-                for="submit-public-documents"
-                class="font-outfit text-text-brand cursor-pointer text-sm font-bold"
-              >
-                Submit as public documents
-              </Label>
-              <Switch
-                id="submit-public-documents"
-                bind:checked={submitPublicDocuments}
-                onCheckedChange={toggleSubmitPublicDocuments}
-              />
-            </div>
-          {/if}
-
-          <div class="flex items-center justify-between">
-            <Label class="font-outfit text-text-brand text-sm font-bold">Theme</Label>
-            <button
-              onclick={toggleMode}
-              class="border-brutal-border hover:border-nogon-indigo flex cursor-pointer items-center gap-2 rounded border-[3px] bg-transparent px-3 py-1.5 transition-all"
-              aria-label="Toggle theme"
-            >
-              {#if mode.current === 'light'}
-                <Sun size={16} />
-                <span class="font-outfit text-text-brand text-sm font-bold">Light</span>
-              {:else}
-                <Moon size={16} />
-                <span class="font-outfit text-text-brand text-sm font-bold">Dark</span>
-              {/if}
-            </button>
-          </div>
-        </form>
+        <div class="flex items-center justify-between">
+          <Label class="font-outfit text-text-brand text-sm font-bold">Theme</Label>
+          <button
+            type="button"
+            onclick={toggleMode}
+            class="border-brutal-border hover:border-nogon-indigo flex cursor-pointer items-center gap-2 rounded border-[3px] bg-transparent px-3 py-1.5 transition-all"
+            aria-label="Toggle theme"
+          >
+            {#if mode.current === 'light'}
+              <Sun size={16} />
+              <span class="font-outfit text-text-brand text-sm font-bold">Light</span>
+            {:else}
+              <Moon size={16} />
+              <span class="font-outfit text-text-brand text-sm font-bold">Dark</span>
+            {/if}
+          </button>
+        </div>
       </Card.Content>
     </Card.Root>
   {:else}
@@ -481,7 +495,7 @@
     </div>
 
     <!-- Reindex section -->
-    {#if tabURL}
+    {#if tabURL && $profile?.status === 'connected'}
       <div class="border-brutal-border border-b-[3px] px-5 py-4">
         {#if isPageSkipped}
           <p class="text-text-brand mb-3 text-sm">
@@ -500,72 +514,50 @@
       <!-- Label section -->
       <div class="border-brutal-border border-b-[3px] px-5 py-4">
         <div class="mb-2 flex items-center gap-1">
-          <p class="font-outfit text-text-brand text-xs font-bold tracking-widest">Label</p>
+          <Label
+            for="page-label"
+            class="font-outfit text-text-brand text-xs font-bold tracking-widest"
+          >
+            Label
+          </Label>
           <Tooltip.Provider delayDuration={0}>
             <Tooltip.Root>
-              <Tooltip.Trigger>
+              <Tooltip.Trigger aria-label="About page labels">
                 <Info size={16} class="cursor-help" />
               </Tooltip.Trigger>
               <Tooltip.Portal>
                 <Tooltip.Content class="max-w-52 text-xs">
                   Search with <span class="font-mono">label:yourtext</span> to filter results.<br />
-                  Useful for labeling pages, research sessions or differentiating browser profiles.
+                  The default label applies to future pages indexed from this browser profile.
                 </Tooltip.Content>
               </Tooltip.Portal>
             </Tooltip.Root>
           </Tooltip.Provider>
         </div>
-        <div class="flex gap-2">
-          <Input
-            type="text"
-            bind:value={pageLabel}
-            placeholder="Add label..."
-            class="bg-page-bg border-nogon-indigo font-fira text-text-brand placeholder:text-text-brand-muted focus-visible:border-nogon-coral h-9 flex-1 border-[3px] px-3 text-sm shadow-none transition-colors focus-visible:ring-0"
-          />
-          <Tooltip.Provider delayDuration={0}>
-            <Tooltip.Root>
-              <Tooltip.Trigger>
-                {#snippet child({ props })}
-                  <Button
-                    {...props}
-                    variant="outline"
-                    onclick={saveLabel}
-                    aria-label="Save label"
-                    class="border-brutal-border font-outfit hover:border-nogon-indigo h-9 border-[3px] px-3 text-sm font-bold tracking-wide transition-all hover:shadow-[3px_3px_0_var(--brutal-shadow)]"
-                  >
-                    <Save size={16} />
-                  </Button>
-                {/snippet}
-              </Tooltip.Trigger>
-              <Tooltip.Portal>
-                <Tooltip.Content class="max-w-52 text-xs">
-                  Save as default label applied to all pages you index from now on with this profile
-                </Tooltip.Content>
-              </Tooltip.Portal>
-            </Tooltip.Root>
-          </Tooltip.Provider>
-          <Tooltip.Provider delayDuration={0}>
-            <Tooltip.Root>
-              <Tooltip.Trigger>
-                {#snippet child({ props })}
-                  <Button
-                    {...props}
-                    variant="outline"
-                    onclick={applyLabel}
-                    aria-label="Apply label to this page"
-                    class="border-brutal-border font-outfit hover:border-nogon-indigo h-9 border-[3px] px-3 text-sm font-bold tracking-wide transition-all hover:shadow-[3px_3px_0_var(--brutal-shadow)]"
-                  >
-                    <Check size={16} />
-                  </Button>
-                {/snippet}
-              </Tooltip.Trigger>
-              <Tooltip.Portal>
-                <Tooltip.Content class="max-w-52 text-xs">
-                  Apply label to this page only
-                </Tooltip.Content>
-              </Tooltip.Portal>
-            </Tooltip.Root>
-          </Tooltip.Provider>
+        <Input
+          id="page-label"
+          type="text"
+          bind:value={pageLabel}
+          placeholder="Add label..."
+          class="bg-page-bg border-nogon-indigo font-fira text-text-brand placeholder:text-text-brand-muted focus-visible:border-nogon-coral h-9 border-[3px] px-3 text-sm shadow-none transition-colors focus-visible:ring-0"
+        />
+        <div class="mt-2 grid grid-cols-2 gap-2">
+          <Button
+            variant="outline"
+            size="sm"
+            onclick={applyLabel}
+            class="border-brutal-border font-outfit hover:border-nogon-indigo border-[3px] px-2 font-bold hover:shadow-[3px_3px_0_var(--brutal-shadow)]"
+          >
+            Apply to this page
+          </Button>
+          <Button
+            variant="outline"
+            size="sm"
+            onclick={saveDefaultLabel}
+            class="border-brutal-border font-outfit hover:border-nogon-indigo border-[3px] px-2 font-bold hover:shadow-[3px_3px_0_var(--brutal-shadow)]"
+          >
+            Save as default
+          </Button>
         </div>
       </div>
 
@@ -583,7 +575,7 @@
       {/if}
 
       <!-- Disable indexing section -->
-      {#if tabURL && !isPageSkipped}
+      {#if !isPageSkipped}
         <SkipRuleActions
           urlLabel="This Page"
           onAddSkipRule={handleAddSkipRule}
@@ -591,30 +583,15 @@
         />
       {/if}
     {/if}
-
-    <!-- Authenticate section -->
-    {#if authCheckPassed === false}
-      <div class="border-brutal-border border-b-[3px] px-5 py-4">
-        <Button
-          variant="outline"
-          onclick={authenticate}
-          class="border-brutal-border font-outfit hover:border-nogon-indigo h-9 w-full border-[3px] text-sm font-bold tracking-wide transition-all hover:shadow-[3px_3px_0_var(--brutal-shadow)]"
-        >
-          Authenticate with Browser Session
-        </Button>
-      </div>
-    {/if}
   {/if}
   <!-- Status message -->
-  {#if message}
+  {#if message && messageType !== 'error'}
     {#key messageKey}
       <div
         transition:slide
         class="font-inter mx-5 my-4 border-l-[4px] px-4 py-3 text-sm {messageType === 'success'
           ? 'border-l-nogon-teal bg-nogon-teal/10 text-nogon-teal'
-          : messageType === 'info'
-            ? 'border-l-nogon-indigo/60 bg-nogon-indigo/10 text-nogon-indigo'
-            : 'border-l-nogon-rose bg-nogon-rose/10 text-nogon-rose'}"
+          : 'border-l-nogon-indigo/60 bg-nogon-indigo/10 text-nogon-indigo'}"
       >
         {message}
       </div>

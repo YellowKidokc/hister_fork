@@ -7,6 +7,7 @@
     WebSocketManager,
     KeyHandler,
     getSearchUrl,
+    collectSearchPages,
     exportJSON,
     exportCSV,
     exportRSS,
@@ -19,10 +20,19 @@
     isIMEKeyboardEvent,
   } from '#lib/search.js';
   import { fetchConfig, apiFetch, getUserId } from '#lib/api.js';
+  import { canDeleteDocumentByID, deleteDocumentByID } from '#lib/document-delete.js';
+  import DeleteResultDialog from '#lib/components/DeleteResultDialog.svelte';
+  import PreferenceStatus from '#lib/components/PreferenceStatus.svelte';
+  import PreferenceGroup from '#lib/components/PreferenceGroup.svelte';
+  import { getPreferences } from '#lib/preferences.svelte.js';
   import { createDebouncer } from '#lib/debounce.js';
-  import { ResultState } from '#lib/result-state.svelte.js';
-  import { mergeSearchResults, removeSearchResults } from '#lib/search-results.js';
-  import { showHelp } from '#lib/stores.js';
+  import { ResultLinks, ResultState } from '#lib/result-state.svelte.js';
+  import {
+    mergeSearchResults,
+    removeSearchResultByID,
+    removeSearchResults,
+  } from '#lib/search-results.js';
+  import { publicConfig, showHelp } from '#lib/stores.js';
   import { hotkeyDescriptions } from '#lib/hotkeys.js';
   import type {
     SearchResults,
@@ -65,6 +75,7 @@
   import * as Dialog from '@nogon/components/ui/dialog';
   import * as Card from '@nogon/components/ui/card';
   import * as DropdownMenu from '@nogon/components/ui/dropdown-menu';
+  import { Popover } from 'bits-ui';
   import * as Tooltip from '@nogon/components/ui/tooltip';
   import { ScrollArea } from '@nogon/components/ui/scroll-area';
   import {
@@ -75,10 +86,12 @@
     ResultFavicon,
   } from '#lib/components/index.js';
   import { Kbd } from '@nogon/components/ui/kbd';
+  import { toast } from '@nogon/components/ui/sonner';
   import {
     Search,
     Star,
     Pin,
+    PinOff,
     Globe,
     Eye,
     Trash2,
@@ -108,12 +121,7 @@
     title: string;
     subtitle: string;
     searchUrl: string;
-    openResultsOnNewTab: boolean;
-    showSuggestions: boolean;
     hotkeys: Record<string, string>;
-    semanticEnabled: boolean;
-    similarityThreshold: number;
-    semanticWeight: number;
     authenticated: boolean;
     public: boolean;
     canWrite: boolean;
@@ -147,12 +155,7 @@
     title: 'Nogon',
     subtitle: 'Your own search engine',
     searchUrl: '',
-    openResultsOnNewTab: false,
-    showSuggestions: false,
     hotkeys: {},
-    semanticEnabled: false,
-    similarityThreshold: 0.5,
-    semanticWeight: 0.4,
     authenticated: true,
     public: false,
     canWrite: true,
@@ -194,11 +197,12 @@
   let searchInProgress = $state(false);
   let completedSearchMessage = $state('');
   let latestSearchRequest = 0;
-  let latestPageRequest = 0;
-  let accumulatedDocs = $state<SearchResult[]>([]);
-  let pageKey = $state('');
-  let hasMore = $state(false);
-  let loadingMoreForQuery = $state('');
+  let pendingPageRequest = 0;
+  const hasMore = $derived(!!lastResults?.page_key);
+  const exportFormats = ['JSON', 'CSV', 'RSS'] as const;
+  let exportScope = $state<'loaded' | 'all'>('loaded');
+  let exportRequest = $state<AbortController | null>(null);
+  let exportError = $state('');
   let sentinelEl = $state<HTMLElement | undefined>();
   let highlightIdx = $state(0);
   const currentSort = $derived(sortValueFromQuery(query, config.search));
@@ -212,51 +216,59 @@
   let showPopup = $state(false);
   let popupUrl = $state('');
   let popupHintTitle = $state('');
-  let disablePreviews = $state(false);
-  let expandSnippets = $state(localStorage.getItem('hister-expanded-snippets') === 'true');
-  const savedShowSuggestions = localStorage.getItem('hister-show-suggestions');
-  let showSuggestionsOverride = $state<boolean | undefined>(
-    savedShowSuggestions === 'true' ? true : savedShowSuggestions === 'false' ? false : undefined,
-  );
-  const showSuggestions = $derived(showSuggestionsOverride ?? config.showSuggestions);
+  const preferences = getPreferences();
+  const resultLinks = new ResultLinks();
+  const suggestionsPreference = $derived(preferences.read('showSuggestions'));
+  const showSuggestions = $derived(preferences.status !== 'loading' && suggestionsPreference.value);
 
   const previewState = new PreviewState({
-    storageKey: 'hister-panel-open',
+    panelPreference: 'openSearchPanel',
     onReturn: pushSearchHistory,
+    replaceWithResults: replaceSearchHistory,
     beforeOpen: () => debouncedURLUpdate.flush(),
   });
 
   let resultsShown = $state(false);
 
-  function storedSemanticValue(key: string): number | undefined {
-    const stored = localStorage.getItem(key);
-    if (!stored?.trim()) return undefined;
-    const value = Number(stored);
-    return Number.isFinite(value) && value >= 0 && value <= 1 ? value : undefined;
-  }
-
-  const savedSimilarityThreshold = storedSemanticValue('hister-semantic-threshold');
-  const savedSemanticWeight = storedSemanticValue('hister-semantic-weight');
-  // Wait for server defaults before persisting settings that have not been saved yet.
-  let semanticSettingsReady = $state(false);
-  let semanticOn = $state(localStorage.getItem('hister-semantic-on') === 'true');
-  let similarityThreshold = $state(savedSimilarityThreshold ?? 0.5);
-  let semanticWeight = $state(savedSemanticWeight ?? 0.4);
-  const currentSearchMessage = $derived(JSON.stringify(buildSearchQuery(query, searchQueryOpts())));
+  const semanticAvailable = $derived(preferences.read('useSemanticSearch').available);
+  const useSemanticSearch = preferences.observeValue('useSemanticSearch');
+  const similarityThreshold = preferences.observeValue('similarityThreshold');
+  const semanticWeight = preferences.observeValue('semanticWeight');
+  const semanticOn = $derived(semanticAvailable && useSemanticSearch() === true);
+  const currentSearchMessage = $derived.by(() => {
+    if (
+      semanticAvailable &&
+      (useSemanticSearch() === undefined || (semanticOn && similarityThreshold() === undefined))
+    )
+      return null;
+    return JSON.stringify(buildSearchQuery(query, searchQueryOpts()));
+  });
   const searchPending = $derived(
     !!query && (searchInProgress || currentSearchMessage !== completedSearchMessage),
   );
   const isSearchLoading = $derived(searchPending && connectionState !== 'disconnected');
 
-  let showDeleteConfirm = $state(false);
-  let deleteConfirmUrl = $state('');
-  let deleteConfirmSkip = $state(false);
+  let deleteDialog: ReturnType<typeof DeleteResultDialog>;
+  const canDeleteByID = $derived(canDeleteDocumentByID($publicConfig));
 
   let showDeleteAllConfirm = $state(false);
   let deleteError: string | null = $state(null);
   let deleteErrorTimer: any = null;
 
   let recentSearches: string[] = $state([]);
+  let pinnedSearches = $state.raw<string[]>([]);
+  const pinPrefix = $derived.by(() => {
+    const config = $publicConfig;
+    if (!config) return null;
+    const owner = config.authenticated ? (config.userId ?? 'instance') : 'guest';
+    return `nogon-pinned-search:${JSON.stringify([config.basePath || '/', owner])}:`;
+  });
+  const currentSearchPinned = $derived(pinnedSearches.includes(query.trim()));
+  const recentUnpinnedSearches = $derived(
+    [...new Set(recentSearches)]
+      .filter((search) => !pinnedSearches.includes(search.trim()))
+      .slice(0, 8),
+  );
   let rulesCount = $state(0);
   let aliasesCount = $state(0);
   let historyCount = $state(0);
@@ -456,26 +468,42 @@
     tipWasSearching = isSearching;
   });
 
-  const mergedResults = $derived(
-    mergeSearchResults(accumulatedDocs, lastResults?.semantic_hits, {
-      semanticEnabled: semanticOn && config.semanticEnabled,
-      weight: semanticWeight,
+  function getDisplayResults(results: SearchResults | null): DisplayResult[] {
+    const merged = mergeSearchResults(results?.documents ?? [], results?.semantic_hits, {
+      semanticEnabled: semanticOn,
+      weight: semanticWeight() ?? 0,
       sort: currentSort,
       userId: getUserId(),
-    }),
-  );
+    });
+    return [
+      ...(results?.history ?? []).map((r) => ({
+        ...r,
+        isPinned: r.pinned ?? false,
+        isHistoryResult: true,
+      })),
+      ...merged.map((r) => ({ ...r, isPinned: false, isHistoryResult: false })),
+    ];
+  }
 
-  let rerank = $state<{ search: string; ids: string[] } | null>(null);
+  let rerank = $state<{ search: string | null; ids: string[] } | null>(null);
   let rerankBusy = $state(false);
   let rerankError = $state('');
-  const rerankIDs = $derived(mergedResults.flatMap((r) => (r.id ? [r.id] : [])).slice(0, 30));
+  const baseResults = $derived(getDisplayResults(lastResults));
+  const rerankIDs = $derived(
+    baseResults.flatMap((r) => (!r.isHistoryResult && r.id ? [r.id] : [])).slice(0, 30),
+  );
   const activeRerank = $derived(rerank?.search === currentSearchMessage ? rerank : null);
-  const orderedResults = $derived.by(() => {
-    if (!activeRerank) return mergedResults;
+  const displayResults = $derived.by((): DisplayResult[] => {
+    if (!activeRerank) return baseResults;
     const order = new Map(activeRerank.ids.map((id, index) => [id, index]));
-    return [...mergedResults].sort(
-      (a, b) => (order.get(a.id ?? '') ?? order.size) - (order.get(b.id ?? '') ?? order.size),
-    );
+    const history = baseResults.filter((r) => r.isHistoryResult);
+    const docs = baseResults.filter((r) => !r.isHistoryResult);
+    return [
+      ...history,
+      ...[...docs].sort(
+        (a, b) => (order.get(a.id ?? '') ?? order.size) - (order.get(b.id ?? '') ?? order.size),
+      ),
+    ];
   });
 
   async function rerankResults() {
@@ -498,28 +526,23 @@
     }
   }
 
-  const historyLen = $derived((lastResults?.history as any)?.length || 0);
-  const docsLen = $derived(mergedResults.length);
-  const totalResults = $derived(historyLen + docsLen);
+  const totalResults = $derived(displayResults.length);
+  // Pinned and semantic results can overlap keyword matches on later pages.
+  const exportTotal = $derived(
+    lastResults?.history?.length || lastResults?.semantic_hits?.length
+      ? undefined
+      : lastResults?.total,
+  );
+  const hasMoreToExport = $derived(
+    hasMore && (exportTotal === undefined || totalResults < exportTotal),
+  );
   const resultCount = $derived(Math.max(lastResults?.total ?? 0, totalResults));
   const hasResults = $derived(!searchPending && totalResults > 0);
   const showPreviewPanel = $derived(
     hasResults &&
-      !disablePreviews &&
+      previewState.available &&
       (previewState.fullscreen || (previewState.panelOpen && previewState.isDesktop)),
   );
-  const displayResults = $derived<DisplayResult[]>([
-    ...(lastResults?.history ?? []).map((r): DisplayResult => ({
-      ...r,
-      isPinned: r.pinned ?? false,
-      isHistoryResult: true,
-    })),
-    ...orderedResults.map((r): DisplayResult => ({
-      ...r,
-      isPinned: false,
-      isHistoryResult: false,
-    })),
-  ]);
   const panelResult = $derived(
     displayResults.find(
       (result) =>
@@ -528,9 +551,7 @@
     ),
   );
   const panelSearchScore = $derived(
-    config.semanticEnabled && semanticOn && !panelResult?.isPinned
-      ? panelResult?.finalScore
-      : undefined,
+    semanticOn && !panelResult?.isPinned ? panelResult?.finalScore : undefined,
   );
 
   // Faceted navigation — lazy fetch on dropdown open
@@ -553,7 +574,7 @@
   let facetsCache = $state(new Map<string, FacetsResult>());
   let facetsLoading = $state(false);
   let filtersDropdownOpen = $state(false);
-  let actionsDropdownOpen = $state(false);
+  let actionsOpen = $state(false);
   let sortDropdownOpen = $state(false);
   // Maps facet name (e.g. "domains", "languages") to the requested top-N size.
   let facetSizes = $state(new Map<string, number>());
@@ -749,7 +770,6 @@
       onOpen: () => {
         connected = true;
         connectionState = 'connected';
-        if (query) sendQuery(query);
       },
       onMessage: renderResults,
       onClose: () => {
@@ -784,29 +804,64 @@
 
   function searchQueryOpts(pageKey = ''): SearchQueryOptions {
     return {
-      semantic: { enabled: semanticOn && config.semanticEnabled, threshold: similarityThreshold },
+      semantic: { enabled: semanticOn, threshold: semanticOn ? (similarityThreshold() ?? 0) : 0 },
       pageKey,
       limit: RESULTS_PER_PAGE,
     };
   }
 
-  function sendQuery(q: string) {
+  function sendQuery() {
+    if (currentSearchMessage === null) return;
     searchInProgress = true;
-    latestPageRequest = 0;
-    loadingMoreForQuery = '';
-    pageKey = '';
-    hasMore = false;
-    latestSearchRequest =
-      wsManager?.send(JSON.stringify(buildSearchQuery(q, searchQueryOpts()))) ?? 0;
+    pendingPageRequest = 0;
+    latestSearchRequest = wsManager?.send(currentSearchMessage) ?? 0;
   }
 
   function loadMoreResults() {
-    if (searchPending || !pageKey || !hasMore || loadingMoreForQuery) return;
-    loadingMoreForQuery = query;
-    latestPageRequest =
+    const pageKey = lastResults?.page_key;
+    if (searchPending || !pageKey || pendingPageRequest) return;
+    pendingPageRequest =
       wsManager?.sendImmediate(JSON.stringify(buildSearchQuery(query, searchQueryOpts(pageKey)))) ??
       0;
   }
+
+  async function exportResults(format: (typeof exportFormats)[number]) {
+    if (!lastResults || searchPending || exportRequest) return;
+    const text = query;
+    const controller = new AbortController();
+    exportRequest = controller;
+    exportError = '';
+    try {
+      const results =
+        exportScope === 'all' && hasMoreToExport
+          ? await collectSearchPages(
+              lastResults,
+              new URL(config.wsUrl).pathname,
+              buildSearchQuery(text, searchQueryOpts()),
+              controller.signal,
+            )
+          : lastResults;
+      if (controller.signal.aborted) return;
+      if (format === 'JSON') {
+        exportJSON(results);
+        return;
+      }
+      const rows = results === lastResults ? displayResults : getDisplayResults(results);
+      if (format === 'CSV') exportCSV(rows);
+      else exportRSS(rows, text);
+    } catch {
+      if (!controller.signal.aborted) exportError = 'Could not export the results. Try again.';
+    } finally {
+      exportRequest = null;
+    }
+  }
+
+  $effect(() => {
+    currentSearchMessage;
+    exportScope = 'loaded';
+    exportError = '';
+    return () => exportRequest?.abort();
+  });
 
   let lastPushedEmpty = true;
   const debouncedURLUpdate = createDebouncer(updateURL, 1000);
@@ -865,7 +920,7 @@
       const params = new URLSearchParams(window.location.search);
       query = queryFromSearchParams(params);
       lastPushedEmpty = !query;
-      if (query && connected) sendQuery(query);
+      if (query && connected) sendQuery();
       if (!query) {
         autocomplete = '';
         lastResults = null;
@@ -875,44 +930,34 @@
 
   function renderResults(event: MessageEvent, request: WebSocketRequest) {
     if (!query) return;
-    const isLoadMore =
-      request.id === latestPageRequest && !searchPending && loadingMoreForQuery === query;
-    if (
-      !isLoadMore &&
-      (request.id !== latestSearchRequest || request.message !== currentSearchMessage)
-    )
+    if (request.id === pendingPageRequest && !searchPending && lastResults) {
+      const page = parseSearchResults(event.data);
+      lastResults = {
+        ...lastResults,
+        ...page,
+        documents: [...(lastResults.documents ?? []), ...(page.documents ?? [])],
+        page_key: page.page_key,
+      };
+      pendingPageRequest = 0;
       return;
-    const res = parseSearchResults(event.data);
-    loadingMoreForQuery = '';
-    if (isLoadMore) {
-      accumulatedDocs = [...accumulatedDocs, ...(res.documents ?? [])];
-      lastResults = { ...lastResults!, ...res, documents: accumulatedDocs };
-    } else {
-      searchInProgress = false;
-      completedSearchMessage = request.message;
-      accumulatedDocs = res.documents ?? [];
-      lastResults = res;
-      autocomplete = (query && res.query_suggestion) || '';
-      highlightIdx = 0;
-      if (!isComposing) resultsShown = true;
     }
-    hasMore = !!res.page_key;
-    pageKey = res.page_key ?? '';
+    if (request.id !== latestSearchRequest || request.message !== currentSearchMessage) return;
+    const res = parseSearchResults(event.data);
+    lastResults = { ...res, documents: res.documents ?? [] };
+    searchInProgress = false;
+    completedSearchMessage = request.message;
+    autocomplete = res.query_suggestion || '';
+    highlightIdx = 0;
+    if (!isComposing) resultsShown = true;
   }
 
-  function openResult(url: string, title: string, newWindow = false, sourceUrl = url) {
+  function recordResultOpen(url: string, title: string) {
     debouncedURLUpdate.flush();
-    if (config.openResultsOnNewTab) newWindow = true;
-    sendHistoryBeacon(sourceUrl, title, query);
-    openURL(url, newWindow);
-  }
-
-  function sendHistoryBeacon(url: string, title: string, queryStr: string) {
     if (!config.historyEnabled) return;
     const payload = JSON.stringify({
       url,
       title,
-      query: queryStr,
+      query,
       delete: false,
     });
     try {
@@ -935,57 +980,22 @@
     }, 6000);
   }
 
-  async function deleteResult(url: string) {
-    if (!config.canWrite) return;
-    const res = await apiFetch('/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        query: 'url:"' + url.replaceAll('"', '\\"') + '"',
-      }),
-    });
-    if (!res.ok) {
-      const text = await res.text();
-      setDeleteError(text || 'Delete failed.');
-      return;
+  async function deleteResult(id: string) {
+    try {
+      await deleteDocumentByID(id);
+      if (lastResults) applyResultRemoval(removeSearchResultByID(lastResults, id));
+    } catch (error) {
+      setDeleteError((error as Error).message);
     }
-    const data = await res.json();
-    if (!data.deleted) {
-      setDeleteError('Document not found in index. Run "nogon reindex" to fix stale entries.');
-      return;
-    }
-    removeResult(url);
   }
 
   function deleteSelectedResult(e?: KeyboardEvent) {
     if (e) e.preventDefault();
-    if (!config.canWrite) return;
-    const links = document.querySelectorAll<HTMLAnchorElement>('[data-result] [data-result-link]');
-    const link = links[highlightIdx];
-    if (!link) return;
-    const url = link.getAttribute('data-result-link') ?? link.getAttribute('href');
-    if (!url) return;
-    if (localStorage.getItem('hister-skip-delete-confirm') === 'true') {
-      deleteResult(url);
-      return;
-    }
-    deleteConfirmUrl = url;
-    deleteConfirmSkip = false;
-    showDeleteConfirm = true;
+    if (hasResults && !previewState.fullscreen) requestDelete(displayResults[highlightIdx]);
   }
 
-  function confirmDelete() {
-    if (deleteConfirmSkip) {
-      localStorage.setItem('hister-skip-delete-confirm', 'true');
-    }
-    showDeleteConfirm = false;
-    deleteResult(deleteConfirmUrl);
-    deleteConfirmUrl = '';
-  }
-
-  function cancelDelete() {
-    showDeleteConfirm = false;
-    deleteConfirmUrl = '';
+  function requestDelete(result: DisplayResult | undefined) {
+    if (result && !result.isPinned) deleteDialog.request(result);
   }
 
   async function deleteAllResults() {
@@ -1010,7 +1020,7 @@
       return;
     }
     // Refresh because semantic and history matches may fall outside the deleted query.
-    if (connected) sendQuery(query);
+    if (connected) sendQuery();
     else removeMatchingResults(() => true);
   }
 
@@ -1021,30 +1031,38 @@
 
   function cancelDeleteAll() {
     showDeleteAllConfirm = false;
+    actionsOpen = true;
   }
 
   const resultStates = new Map<string, ResultState>();
 
-  function getResultState(url: string, initialLabel?: string): ResultState {
-    if (!resultStates.has(url)) {
-      resultStates.set(url, new ResultState(initialLabel));
+  function getResultState(result: DisplayResult): ResultState {
+    // A global document's ID can equal the URL of a history entry.
+    const source = result.isHistoryResult ? 'history' : 'document';
+    const key = `${source}:${result.id || result.url}`;
+    let state = resultStates.get(key);
+    if (!state) {
+      state = new ResultState(result.label);
+      resultStates.set(key, state);
     }
-    return resultStates.get(url)!;
+    return state;
   }
 
-  function setExpandSnippets(expanded: boolean) {
-    expandSnippets = expanded;
+  let appliedSnippetDefault = $state(false);
+  $effect(() => {
+    // Keep excerpts in place while a returning tab verifies the current account.
+    if (preferences.status === 'loading') return;
+    const expanded = preferences.read('expandSnippets').value;
+    if (expanded === appliedSnippetDefault) return;
+    appliedSnippetDefault = expanded;
     for (const state of resultStates.values()) state.snippetExpanded = undefined;
-    localStorage.setItem('hister-expanded-snippets', String(expanded));
-  }
+  });
 
-  function setShowSuggestions(enabled: boolean) {
-    showSuggestionsOverride = enabled;
-    querySuggestionOpen = enabled;
+  $effect(() => {
+    querySuggestionOpen = showSuggestions;
     querySuggestionIndex = 0;
     querySuggestionKeyboardActive = false;
-    localStorage.setItem('hister-show-suggestions', String(enabled));
-  }
+  });
 
   function measureSnippet(node: HTMLElement, result: { state: ResultState; text: string }) {
     let active = true;
@@ -1076,17 +1094,17 @@
   }
 
   function removeMatchingResults(matches: (doc: SearchResult) => boolean) {
-    if (!lastResults) return;
-    lastResults = removeSearchResults({ ...lastResults, documents: accumulatedDocs }, matches);
-    accumulatedDocs = lastResults.documents ?? [];
+    if (lastResults) applyResultRemoval(removeSearchResults(lastResults, matches));
+  }
+
+  function applyResultRemoval(remaining: SearchResults) {
+    lastResults = remaining;
     highlightIdx = Math.min(highlightIdx, Math.max(0, totalResults - 1));
     facetsCache = new Map();
     // Discard a page fetched before deletion so it cannot restore stale results.
-    latestPageRequest = 0;
-    loadingMoreForQuery = '';
+    pendingPageRequest = 0;
     if (lastResults.total === 0 && totalResults === 0) {
-      hasMore = false;
-      pageKey = '';
+      lastResults.page_key = undefined;
     }
   }
 
@@ -1148,8 +1166,9 @@
       highlightIdx
     ];
     if (res) {
-      const href = res.getAttribute('href')!;
-      openResult(href, res.innerText, newWindow, res.dataset.resultLink || href);
+      resultLinks.open(res.href, newWindow, () =>
+        recordResultOpen(res.dataset.resultLink || res.href, res.innerText),
+      );
     }
   }
 
@@ -1179,7 +1198,7 @@
     if (e) e.preventDefault();
     if (isInputFocus && autocomplete && query !== autocomplete) {
       query = autocomplete;
-      sendQuery(query);
+      sendQuery();
     } else {
       return true;
     }
@@ -1326,17 +1345,14 @@
   }
 
   function handleKeydown(e: KeyboardEvent) {
-    if (e.defaultPrevented || isIMEKeyboardEvent(e)) return;
-    if (showDeleteConfirm) {
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        confirmDelete();
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        cancelDelete();
-      }
+    if (actionsOpen || e.defaultPrevented || isIMEKeyboardEvent(e)) return;
+    if (
+      !isSearching &&
+      (e.key === 'Tab' ||
+        ((e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLButtonElement))
+    )
       return;
-    }
+    if (deleteDialog?.handleKeydown(e)) return;
     const isInputFocus =
       document.activeElement instanceof HTMLInputElement ||
       document.activeElement instanceof HTMLTextAreaElement;
@@ -1362,6 +1378,50 @@
   function clickChip(q: string) {
     query = q;
     inputEl?.focus();
+  }
+
+  function loadPinnedSearches() {
+    const prefix = pinPrefix;
+    const searches: string[] = [];
+    if (prefix) {
+      for (let i = 0; i < localStorage.length; i++) {
+        const key = localStorage.key(i);
+        if (key?.startsWith(prefix)) searches.push(key.slice(prefix.length));
+      }
+    }
+    pinnedSearches = searches.sort((a, b) => a.localeCompare(b));
+  }
+
+  $effect(loadPinnedSearches);
+
+  function syncPinnedSearches(event: StorageEvent) {
+    if (
+      event.storageArea === localStorage &&
+      pinPrefix &&
+      (event.key === null || event.key.startsWith(pinPrefix))
+    ) {
+      loadPinnedSearches();
+    }
+  }
+
+  function setSearchPinned(text: string, pinned: boolean) {
+    const search = text.trim();
+    if (!pinPrefix || !search) return;
+    // Each query has its own key so concurrent edits in other tabs cannot drop a pin.
+    const key = pinPrefix + search;
+    try {
+      if (pinned) localStorage.setItem(key, '1');
+      else localStorage.removeItem(key);
+    } catch {
+      toast.error('Could not update pinned searches in this browser.');
+      return;
+    }
+    loadPinnedSearches();
+    if (pinned && !(localStorage instanceof Storage)) {
+      toast.info('Search pinned for this tab only.');
+    } else if (isSearching) {
+      toast.success(pinned ? 'Search pinned to your home page.' : 'Search unpinned.');
+    }
   }
 
   async function loadQueryAliases() {
@@ -1540,7 +1600,7 @@
   });
   $effect(() => {
     if (query && connected) {
-      sendQuery(query);
+      sendQuery();
       localStorage.setItem('lastQuery', query);
     }
   });
@@ -1549,37 +1609,18 @@
       searchInProgress = false;
       completedSearchMessage = '';
       latestSearchRequest = 0;
-      latestPageRequest = 0;
+      pendingPageRequest = 0;
       autocomplete = '';
       lastResults = null;
-      accumulatedDocs = [];
-      pageKey = '';
-      hasMore = false;
-      loadingMoreForQuery = '';
     }
   });
-  // Persist and react to semantic setting changes.
-  $effect(() => {
-    localStorage.setItem('hister-semantic-on', String(semanticOn));
-    if (query && connected) sendQuery(query);
-  });
-  $effect(() => {
-    if (!semanticSettingsReady) return;
-    localStorage.setItem('hister-semantic-threshold', String(similarityThreshold));
-    if (query && connected) sendQuery(query);
-  });
-  $effect(() => {
-    if (!semanticSettingsReady) return;
-    localStorage.setItem('hister-semantic-weight', String(semanticWeight));
-  });
-
   $effect(() => {
     if (lastResults && !searchPending && !hasResults && previewState.fullscreen)
       previewState.exitFullscreen();
   });
 
   // Auto-load the readability panel for the focused result on desktop.
-  // Tracks mergedResults (not just lastResults) so that reordering caused by
+  // Tracks displayResults so that reordering caused by
   // the semantic weight slider also refreshes the panel.
   // Uses data instead of DOM queries so it works when results are hidden (fullscreen mode).
   $effect(() => {
@@ -1609,9 +1650,7 @@
     if (!el) return;
     const observer = new IntersectionObserver(
       (entries) => {
-        if (entries[0].isIntersecting && hasMore && !loadingMoreForQuery) {
-          loadMoreResults();
-        }
+        if (entries[0].isIntersecting) loadMoreResults();
       },
       { rootMargin: '200px' },
     );
@@ -1629,12 +1668,7 @@
         title: appConfig.title ?? 'Nogon',
         subtitle: appConfig.subtitle ?? 'Your own search engine',
         searchUrl: appConfig.searchUrl,
-        openResultsOnNewTab: appConfig.openResultsOnNewTab,
-        showSuggestions: appConfig.showSuggestions ?? false,
         hotkeys: appConfig.hotkeys,
-        semanticEnabled: appConfig.semanticEnabled ?? false,
-        similarityThreshold: appConfig.similarityThreshold ?? 0.1,
-        semanticWeight: appConfig.semanticWeight ?? 0.4,
         authenticated: appConfig.authenticated,
         public: appConfig.public,
         canWrite: appConfig.canWrite,
@@ -1642,13 +1676,6 @@
         historyEnabled: appConfig.historyEnabled,
         search: appConfig.search,
       };
-      disablePreviews = (appConfig as any).disablePreviews ?? false;
-      if (config.semanticEnabled) {
-        // Apply server defaults only when the user has not yet customised these.
-        similarityThreshold = savedSimilarityThreshold ?? config.similarityThreshold;
-        semanticWeight = savedSemanticWeight ?? config.semanticWeight;
-        semanticSettingsReady = true;
-      }
       if (
         !config.canWrite &&
         currentTip.some((part) => part.type === 'link' && part.href.endsWith('/rules'))
@@ -1673,7 +1700,11 @@
   <title>{query ? `${query} - ${config.title} search` : config.title}</title>
 </svelte:head>
 
-<svelte:window onkeydown={handleKeydown} onpopstate={handlePopState} />
+<svelte:window
+  onkeydown={handleKeydown}
+  onpopstate={handlePopState}
+  onstorage={syncPinnedSearches}
+/>
 
 <Dialog.Root bind:open={$showHelp}>
   <Dialog.Content
@@ -1683,9 +1714,9 @@
     <Dialog.Header class="bg-nogon-indigo flex-row items-center justify-between gap-2 px-5 py-4">
       <Dialog.Title class="flex items-center gap-2">
         <Keyboard class="text-primary-foreground size-5" />
-        <span class="font-outfit text-primary-foreground text-lg font-extrabold"
-          >Keyboard Shortcuts</span
-        >
+        <span class="font-outfit text-primary-foreground text-lg font-extrabold">
+          Keyboard Shortcuts
+        </span>
       </Dialog.Title>
       <Dialog.Close class="text-primary-foreground/70 hover:text-primary-foreground p-0.5">
         <X class="size-5" />
@@ -1696,13 +1727,14 @@
         <div
           class="border-border-brand-muted flex items-center justify-between border-b-[1px] py-2.5"
         >
-          <span class="font-inter text-text-brand-secondary"
-            >{hotkeyDescriptions[action] || action}</span
-          >
+          <span class="font-inter text-text-brand-secondary">
+            {hotkeyDescriptions[action] || action}
+          </span>
           <Kbd
             class="bg-muted-surface border-border-brand-muted font-fira text-text-brand h-auto rounded-none border-[2px] px-2.5 py-0.5 text-xs font-semibold"
-            >{key}</Kbd
           >
+            {key}
+          </Kbd>
         </div>
       {/each}
     </Card.Content>
@@ -1710,58 +1742,15 @@
       <p class="font-inter text-text-brand-muted text-xs">
         Press <Kbd
           class="bg-card-surface border-border-brand-muted font-fira h-auto rounded-none border px-1.5 py-0.5 text-[10px]"
-          >?</Kbd
-        > to toggle this dialog
+        >
+          ?
+        </Kbd> to toggle this dialog
       </p>
     </Card.Footer>
   </Dialog.Content>
 </Dialog.Root>
 
-<Dialog.Root bind:open={showDeleteConfirm}>
-  <Dialog.Content
-    escapeKeydownBehavior="ignore"
-    showCloseButton={false}
-    class="border-border-brand bg-card-surface flex max-h-[80vh] max-w-md flex-col gap-0 overflow-hidden rounded-none border-[3px] p-0 shadow-[6px_6px_0px_var(--brutal-shadow)]"
-  >
-    <Dialog.Header class="bg-nogon-rose flex-row items-center justify-between gap-2 px-5 py-4">
-      <Dialog.Title class="flex items-center gap-2">
-        <Trash2 class="text-primary-foreground size-5" />
-        <span class="font-outfit text-primary-foreground text-lg font-extrabold">Delete result</span
-        >
-      </Dialog.Title>
-    </Dialog.Header>
-    <div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
-      <p class="font-inter text-text-brand-secondary text-sm">
-        Are you sure you want to delete this result?
-      </p>
-      <code
-        class="font-fira bg-muted-surface text-text-brand-muted block px-2 py-1 text-xs break-all"
-        title={deleteConfirmUrl}>{deleteConfirmUrl}</code
-      >
-      <label class="flex cursor-pointer items-center gap-2">
-        <input type="checkbox" bind:checked={deleteConfirmSkip} class="accent-nogon-rose" />
-        <span class="font-inter text-text-brand-secondary text-sm">Don't ask again</span>
-      </label>
-    </div>
-    <div class="border-border-brand-muted flex shrink-0 justify-end gap-2 border-t-[3px] px-5 py-3">
-      <Button
-        variant="outline"
-        size="sm"
-        class="border-border-brand-muted text-text-brand-secondary rounded-none"
-        onclick={cancelDelete}
-      >
-        No
-      </Button>
-      <Button
-        size="sm"
-        class="bg-nogon-rose text-primary-foreground hover:bg-nogon-rose/90 rounded-none border-0"
-        onclick={confirmDelete}
-      >
-        Yes, delete
-      </Button>
-    </div>
-  </Dialog.Content>
-</Dialog.Root>
+<DeleteResultDialog bind:this={deleteDialog} onDelete={deleteResult} />
 
 <Dialog.Root bind:open={showDeleteAllConfirm}>
   <Dialog.Content
@@ -1772,21 +1761,22 @@
     <Dialog.Header class="bg-nogon-rose flex-row items-center justify-between gap-2 px-5 py-4">
       <Dialog.Title class="flex items-center gap-2">
         <Trash2 class="text-primary-foreground size-5" />
-        <span class="font-outfit text-primary-foreground text-lg font-extrabold"
-          >Delete all matching results</span
-        >
+        <span class="font-outfit text-primary-foreground text-lg font-extrabold">
+          Delete all matching results
+        </span>
       </Dialog.Title>
     </Dialog.Header>
     <div class="min-h-0 flex-1 space-y-4 overflow-y-auto px-5 py-4">
       <p class="font-inter text-text-brand-secondary text-sm">
-        Are you sure you want to delete <strong
-          >all {lastResults?.total || totalResults} result(s)</strong
-        > matching:
+        Are you sure you want to delete <strong>
+          all {lastResults?.total || totalResults} result(s)
+        </strong> matching:
       </p>
       <code
         class="font-fira bg-muted-surface text-text-brand-muted block px-2 py-1 text-xs break-all"
-        >{query}</code
       >
+        {query}
+      </code>
       <p class="font-inter text-nogon-rose text-xs font-semibold">This action cannot be undone.</p>
     </div>
     <div class="border-border-brand-muted flex shrink-0 justify-end gap-2 border-t-[3px] px-5 py-3">
@@ -1901,22 +1891,30 @@
           onkeydown={handleQueryInputKeydown}
           class="font-inter text-text-brand placeholder:text-text-brand-muted h-full flex-1 border-0 bg-transparent p-0 text-lg font-medium shadow-none focus-visible:ring-0 md:text-2xl"
         />
-        {#if config.semanticEnabled}
+        {#if semanticAvailable}
           <Tooltip.Provider delayDuration={0}>
             <Tooltip.Root>
               <Tooltip.Trigger>
-                <button
-                  type="button"
-                  onclick={() => (semanticOn = !semanticOn)}
-                  class="flex shrink-0 items-center gap-1 px-1.5 py-0.5 text-xs font-semibold transition-colors {semanticOn
-                    ? 'text-nogon-indigo'
-                    : 'text-text-brand-muted hover:text-nogon-indigo'}"
-                  aria-pressed={semanticOn}
-                  aria-label="Toggle semantic search"
-                >
-                  <Sparkles class="size-3.5" />
-                  <span class="hidden md:inline">Semantic</span>
-                </button>
+                {#snippet child({ props })}
+                  <button
+                    {...props}
+                    type="button"
+                    disabled={!preferences.canEdit('useSemanticSearch')}
+                    onclick={() => preferences.set('useSemanticSearch', !semanticOn)}
+                    class="flex shrink-0 items-center gap-1 px-1.5 py-0.5 text-xs font-semibold transition-colors {semanticOn
+                      ? 'text-nogon-indigo'
+                      : 'text-text-brand-muted hover:text-nogon-indigo'}"
+                    aria-pressed={semanticOn}
+                    aria-describedby={preferences.read('useSemanticSearch').saveStatus &&
+                    !actionsOpen
+                      ? 'semantic-save-status'
+                      : props['aria-describedby']}
+                    aria-label="Toggle semantic search"
+                  >
+                    <Sparkles class="size-3.5" />
+                    <span class="hidden md:inline">Semantic</span>
+                  </button>
+                {/snippet}
               </Tooltip.Trigger>
               <Tooltip.Portal>
                 <Tooltip.Content>
@@ -1946,6 +1944,10 @@
           {/if}
         </div>
       </div>
+      {#if semanticAvailable && !actionsOpen}
+        <PreferenceStatus preferenceKey="useSemanticSearch" id="semantic-save-status" />
+      {/if}
+      <PreferenceStatus preferenceKey="openSearchPanel" />
       <QuerySuggestions
         id={querySuggestionListId}
         floating={false}
@@ -2010,8 +2012,10 @@
                 <button
                   class="shrink-0 cursor-pointer opacity-60 hover:opacity-100"
                   onclick={() => (deleteError = null)}
-                  aria-label="Dismiss">✕</button
+                  aria-label="Dismiss"
                 >
+                  ✕
+                </button>
               </div>
             {/if}
             <div
@@ -2045,8 +2049,9 @@
                           {#if activeFilterCount > 0}
                             <span
                               class="bg-nogon-indigo text-background flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10px] leading-none font-bold"
-                              >{activeFilterCount}</span
                             >
+                              {activeFilterCount}
+                            </span>
                           {/if}
                         </Button>
                       {/snippet}
@@ -2090,8 +2095,10 @@
                             {#if currentFacets?.terms?.[facet.name]?.other}
                               <button
                                 class="font-inter text-text-brand-muted hover:text-nogon-indigo mt-1 cursor-pointer text-xs underline-offset-2 hover:underline"
-                                onclick={() => loadMoreFacet(facet.name)}>Load more</button
+                                onclick={() => loadMoreFacet(facet.name)}
                               >
+                                Load more
+                              </button>
                             {/if}
                           </div>
                         {/snippet}
@@ -2109,14 +2116,15 @@
                             <details class="group/custom w-full">
                               <summary
                                 class="font-inter text-text-brand-muted hover:text-nogon-indigo cursor-pointer list-none text-xs underline-offset-2 hover:underline"
-                                >Custom</summary
                               >
+                                Custom
+                              </summary>
                               <div
                                 class="mt-1.5 grid grid-cols-[auto_1fr] items-center gap-x-1.5 gap-y-2"
                               >
-                                <span class="font-inter text-text-brand-secondary text-xs"
-                                  >From:</span
-                                >
+                                <span class="font-inter text-text-brand-secondary text-xs">
+                                  From:
+                                </span>
                                 <Input
                                   type="date"
                                   value={dateFrom}
@@ -2124,8 +2132,9 @@
                                     updateCustomDateFilter('from', event.currentTarget.value)}
                                   class="border-border-brand-muted bg-card-surface text-text-brand font-fira focus-visible:border-nogon-indigo h-7 w-auto min-w-0 border-[2px] px-2 text-xs shadow-none focus-visible:ring-0"
                                 />
-                                <span class="font-inter text-text-brand-secondary text-xs">To:</span
-                                >
+                                <span class="font-inter text-text-brand-secondary text-xs">
+                                  To:
+                                </span>
                                 <Input
                                   type="date"
                                   value={dateTo}
@@ -2158,11 +2167,10 @@
                                         : 'border-border-brand-muted text-text-brand-secondary hover:border-nogon-indigo hover:text-nogon-indigo'}"
                                       onclick={() => toggleDateBucket(name)}
                                     >
-                                      <span
-                                        >{dateFacetValues.find(
-                                          (value) => value.facetBucket === name,
-                                        )?.label ?? name}</span
-                                      >
+                                      <span>
+                                        {dateFacetValues.find((value) => value.facetBucket === name)
+                                          ?.label ?? name}
+                                      </span>
                                       <span class="opacity-60">{count}</span>
                                     </button>
                                   {/if}
@@ -2209,9 +2217,9 @@
                             : 'text-text-brand-muted hover:text-nogon-indigo'}"
                         >
                           <ArrowUpDown class="size-3" />
-                          <span class="max-w-28 truncate"
-                            >{currentSort ? currentSortLabel : 'Sort'}</span
-                          >
+                          <span class="max-w-28 truncate">
+                            {currentSort ? currentSortLabel : 'Sort'}
+                          </span>
                         </Button>
                       {/snippet}
                     </DropdownMenu.Trigger>
@@ -2267,8 +2275,8 @@
                     Web
                   </Button>
                 {/if}
-                <DropdownMenu.Root bind:open={actionsDropdownOpen}>
-                  <DropdownMenu.Trigger>
+                <Popover.Root bind:open={actionsOpen}>
+                  <Popover.Trigger>
                     {#snippet child({ props })}
                       <Button
                         {...props}
@@ -2276,199 +2284,145 @@
                         size="icon"
                         aria-label="Actions"
                         title="Actions"
-                        class="font-inter {actionsDropdownOpen
+                        class="font-inter {actionsOpen
                           ? 'text-nogon-indigo'
                           : 'text-text-brand-muted hover:text-nogon-indigo'}"
                       >
                         <Ellipsis class="size-4" />
                       </Button>
                     {/snippet}
-                  </DropdownMenu.Trigger>
-                  <DropdownMenu.Content
-                    align="end"
-                    class="border-brutal-border bg-card-surface w-80 max-w-[calc(100vw-1rem)] rounded-none border-[3px] p-3 shadow-[4px_4px_0_var(--brutal-shadow)]"
-                  >
-                    <div class="space-y-3">
-                      <label
-                        class="font-inter text-text-brand-secondary flex min-h-8 cursor-pointer items-center gap-2 text-xs"
-                      >
-                        <input
-                          type="checkbox"
-                          checked={showSuggestions}
-                          onchange={(event) => setShowSuggestions(event.currentTarget.checked)}
-                          onkeydown={(event) => {
-                            if (event.key !== 'Escape') event.stopPropagation();
-                          }}
-                          class="accent-nogon-indigo size-4 cursor-pointer"
-                        />
-                        Show suggestions
-                      </label>
-                      <Separator class="bg-border-brand-muted" />
-                      {#if hasResults && previewState.isDesktop && !previewState.panelOpen && !disablePreviews}
-                        <Button
-                          variant="ghost"
-                          size="sm"
-                          class="font-inter text-text-brand-secondary hover:text-nogon-indigo w-full justify-start gap-2 text-xs"
-                          onclick={() => {
-                            previewState.setPanelOpen(true);
-                            actionsDropdownOpen = false;
-                          }}
-                          onkeydown={(event) => {
-                            if (event.key !== 'Escape') event.stopPropagation();
-                          }}
+                  </Popover.Trigger>
+                  <Popover.Portal>
+                    <Popover.Content
+                      aria-label="Search actions"
+                      sideOffset={4}
+                      align="end"
+                      class="border-brutal-border bg-card-surface z-50 max-h-(--bits-popover-content-available-height) w-80 max-w-[calc(100vw-1rem)] overflow-y-auto rounded-none border-[3px] p-3 shadow-[4px_4px_0_var(--brutal-shadow)]"
+                    >
+                      <div class="space-y-3">
+                        <PreferenceGroup group="search" />
+                        <PreferenceStatus sessionOnly />
+                        <a
+                          href={resolve('/preferences')}
+                          class="font-inter text-nogon-indigo inline-block text-xs font-semibold underline underline-offset-2"
                         >
-                          <Eye class="size-3" />
-                          Show preview
-                        </Button>
+                          My preferences
+                        </a>
                         <Separator class="bg-border-brand-muted" />
-                      {/if}
-                      {#if config.semanticEnabled}
-                        <div class="space-y-2">
-                          <p
-                            class="font-inter text-text-brand-muted flex items-center gap-1.5 text-xs font-semibold"
-                          >
-                            <Sparkles class="size-3" />
-                            Semantic Search
-                          </p>
-                          {#if !semanticOn}
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              class="font-inter text-nogon-indigo border-nogon-indigo border-2 text-xs"
-                              onclick={() => (semanticOn = true)}
-                            >
-                              Enable semantic search
-                            </Button>
-                          {/if}
-                          <label
-                            class="font-inter text-text-brand-secondary flex flex-col gap-1 text-xs"
-                          >
-                            <span
-                              >Similarity threshold: <span class="font-fira text-nogon-indigo"
-                                >{similarityThreshold.toFixed(2)}</span
-                              ></span
-                            >
-                            <input
-                              type="range"
-                              min="0"
-                              max="1"
-                              step="0.002"
-                              bind:value={similarityThreshold}
-                              disabled={!semanticOn}
-                              onkeydown={(event) => {
-                                if (event.key !== 'Escape') event.stopPropagation();
-                              }}
-                              class="accent-nogon-indigo w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
-                            />
-                          </label>
-                          <label
-                            class="font-inter text-text-brand-secondary flex flex-col gap-1 text-xs"
-                          >
-                            <span
-                              >Semantic weight: <span class="font-fira text-nogon-indigo"
-                                >{semanticWeight.toFixed(2)}</span
-                              ></span
-                            >
-                            <input
-                              type="range"
-                              min="0"
-                              max="1"
-                              step="0.05"
-                              bind:value={semanticWeight}
-                              disabled={!semanticOn}
-                              onkeydown={(event) => {
-                                if (event.key !== 'Escape') event.stopPropagation();
-                              }}
-                              class="accent-nogon-indigo w-full cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
-                            />
-                          </label>
-                        </div>
-                        {#if hasResults}<Separator class="bg-border-brand-muted" />{/if}
-                      {/if}
-                      {#if hasResults}
-                        <label
-                          class="font-inter text-text-brand-secondary flex min-h-8 cursor-pointer items-center gap-2 text-xs"
-                        >
-                          <input
-                            type="checkbox"
-                            checked={expandSnippets}
-                            onchange={(event) => setExpandSnippets(event.currentTarget.checked)}
-                            onkeydown={(event) => {
-                              if (event.key !== 'Escape') event.stopPropagation();
+                        {#if pinPrefix && query.trim()}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            class="font-inter text-text-brand-secondary hover:text-nogon-indigo w-full justify-start text-sm"
+                            onclick={() => {
+                              setSearchPinned(query, !currentSearchPinned);
+                              actionsOpen = false;
                             }}
-                            class="accent-nogon-indigo size-4 cursor-pointer"
-                          />
-                          Always expand snippets
-                        </label>
-                        <Separator class="bg-border-brand-muted" />
-                        <div class="space-y-2">
-                          <p
-                            class="font-inter text-text-brand-muted flex items-center gap-1.5 text-xs font-semibold"
                           >
-                            <Download class="size-3" />
-                            Export Results
-                          </p>
-                          <div class="flex flex-wrap gap-2">
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              class="border-nogon-indigo text-nogon-indigo hover:bg-nogon-indigo/10 h-7 border-[2px] text-xs"
-                              onclick={() =>
-                                exportJSON({ ...lastResults!, documents: accumulatedDocs })}
-                            >
-                              JSON
-                            </Button>
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              class="border-nogon-indigo text-nogon-indigo hover:bg-nogon-indigo/10 h-7 border-[2px] text-xs"
-                              onclick={() =>
-                                exportCSV({ ...lastResults!, documents: accumulatedDocs }, query)}
-                            >
-                              CSV
-                            </Button>
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              class="border-nogon-indigo text-nogon-indigo hover:bg-nogon-indigo/10 h-7 border-[2px] text-xs"
-                              onclick={() =>
-                                exportRSS({ ...lastResults!, documents: accumulatedDocs }, query)}
-                            >
-                              RSS
-                            </Button>
-                          </div>
-                        </div>
-                        {#if config.canWrite}
+                            {#if currentSearchPinned}
+                              <PinOff class="size-4" /> Unpin search
+                            {:else}
+                              <Pin class="size-4" /> Pin search
+                            {/if}
+                          </Button>
                           <Separator class="bg-border-brand-muted" />
+                        {/if}
+                        {#if hasResults && previewState.isDesktop && !previewState.panelOpen && previewState.available}
+                          <Button
+                            variant="ghost"
+                            size="sm"
+                            class="font-inter text-text-brand-secondary hover:text-nogon-indigo w-full justify-start gap-2 text-xs"
+                            onclick={() => {
+                              previewState.setPanelOpen(true);
+                              actionsOpen = false;
+                            }}
+                          >
+                            <Eye class="size-3" />
+                            Show preview
+                          </Button>
+                          <Separator class="bg-border-brand-muted" />
+                        {/if}
+                        {#if hasResults}
                           <div class="space-y-2">
                             <p
-                              class="font-inter text-nogon-rose flex items-center gap-1.5 text-xs font-semibold"
+                              class="font-inter text-text-brand-muted flex items-center gap-1.5 text-xs font-semibold"
                             >
-                              <Trash2 class="size-3" />
-                              Danger Zone
+                              <Download class="size-3" />
+                              {hasMoreToExport
+                                ? 'Export results'
+                                : `Export ${totalResults} ${totalResults === 1 ? 'result' : 'results'}`}
                             </p>
-                            <Button
-                              variant="outline"
-                              size="sm"
-                              class="border-nogon-rose text-nogon-rose hover:bg-nogon-rose/10 h-7 w-full border-[2px] text-xs"
-                              onclick={() => {
-                                showDeleteAllConfirm = true;
-                              }}
-                            >
-                              <Trash2 class="size-3" />
-                              Delete all matching results
-                            </Button>
+                            {#if hasMoreToExport}
+                              <select
+                                aria-label="Export scope"
+                                bind:value={exportScope}
+                                disabled={!!exportRequest}
+                                class="border-border-brand-muted bg-card-surface text-text-brand w-full rounded border px-2 py-1 text-sm"
+                              >
+                                <option value="loaded">
+                                  {totalResults} loaded {totalResults === 1 ? 'result' : 'results'}
+                                </option>
+                                <option value="all">
+                                  {exportTotal === undefined
+                                    ? 'All matches'
+                                    : `All ${exportTotal} matches`}
+                                </option>
+                              </select>
+                            {/if}
+                            <div class="flex flex-wrap gap-2">
+                              {#each exportFormats as format}
+                                <Button
+                                  variant="outline"
+                                  size="sm"
+                                  class="border-nogon-indigo text-nogon-indigo hover:bg-nogon-indigo/10 h-7 border-[2px] text-xs"
+                                  disabled={!!exportRequest}
+                                  onclick={() => exportResults(format)}
+                                >
+                                  {format}
+                                </Button>
+                              {/each}
+                            </div>
+                            {#if exportRequest}
+                              <p role="status" class="text-text-brand-muted text-xs">
+                                Preparing export…
+                              </p>
+                            {:else if exportError}
+                              <p role="alert" class="text-nogon-rose text-xs">{exportError}</p>
+                            {/if}
                           </div>
+                          {#if config.canWrite}
+                            <Separator class="bg-border-brand-muted" />
+                            <div class="space-y-2">
+                              <p
+                                class="font-inter text-nogon-rose flex items-center gap-1.5 text-xs font-semibold"
+                              >
+                                <Trash2 class="size-3" />
+                                Danger Zone
+                              </p>
+                              <Button
+                                variant="outline"
+                                size="sm"
+                                class="border-nogon-rose text-nogon-rose hover:bg-nogon-rose/10 h-7 w-full border-[2px] text-xs"
+                                onclick={() => {
+                                  actionsOpen = false;
+                                  showDeleteAllConfirm = true;
+                                }}
+                              >
+                                <Trash2 class="size-3" />
+                                Delete all matching results
+                              </Button>
+                            </div>
+                          {/if}
                         {/if}
-                      {/if}
-                      {#if !searchPending && lastResults?.search_duration}
-                        <p class="font-inter text-text-brand-muted text-xs">
-                          Search time: {lastResults.search_duration}
-                        </p>
-                      {/if}
-                    </div>
-                  </DropdownMenu.Content>
-                </DropdownMenu.Root>
+                        {#if !searchPending && lastResults?.search_duration}
+                          <p class="font-inter text-text-brand-muted text-xs">
+                            Search time: {lastResults.search_duration}
+                          </p>
+                        {/if}
+                      </div>
+                    </Popover.Content>
+                  </Popover.Portal>
+                </Popover.Root>
               </div>
             </div>
 
@@ -2493,8 +2447,9 @@
                 <p class="font-inter text-text-brand-muted text-sm">
                   Expanded query: <code
                     class="font-fira bg-muted-surface text-primary px-1.5 py-0.5 text-xs"
-                    >{lastResults.query.text}</code
                   >
+                    {lastResults.query.text}
+                  </code>
                 </p>
               {/if}
 
@@ -2504,17 +2459,17 @@
                     {rerankBusy ? 'Reranking…' : 'Rerank results'}
                   </Button>
                   {#if activeRerank}
-                    <Button size="sm" variant="ghost" onclick={() => (rerank = null)}
-                      >Restore search order</Button
-                    >
+                    <Button size="sm" variant="ghost" onclick={() => (rerank = null)}>
+                      Restore search order
+                    </Button>
                   {/if}
                   {#if rerankError}<p class="text-sm" role="status">{rerankError}</p>{/if}
                 </div>
               {/if}
               {#if displayResults.length > 0}
                 {#each displayResults as r, i}
-                  {@const state = getResultState(r.url, r.label)}
-                  {@const snippetExpanded = state.snippetExpanded ?? expandSnippets}
+                  {@const state = getResultState(r)}
+                  {@const snippetExpanded = state.snippetExpanded ?? appliedSnippetDefault}
                   {@const updated = r.updated ?? r.added}
                   <article
                     data-result
@@ -2528,16 +2483,16 @@
                           href={fileResultUrl(r.url, r.id, r.title || '*title*')}
                           class="result-title font-outfit line-clamp-3 min-w-0 flex-1 text-xl leading-tight font-semibold hover:underline md:text-2xl"
                           title={r.title || '*title*'}
-                          target={config.openResultsOnNewTab ? '_blank' : undefined}
-                          onclick={() => {
-                            debouncedURLUpdate.flush();
-                            sendHistoryBeacon(r.url, r.title || '*title*', query);
-                          }}
+                          aria-busy={!resultLinks.target}
+                          class:cursor-progress={!resultLinks.target}
+                          target={resultLinks.target}
+                          rel="noopener"
+                          onclick={(e) =>
+                            resultLinks.follow(e, () =>
+                              recordResultOpen(r.url, r.title || '*title*'),
+                            )}
                           onauxclick={(e) => {
-                            if (e.button === 1) {
-                              debouncedURLUpdate.flush();
-                              sendHistoryBeacon(r.url, r.title || '*title*', query);
-                            }
+                            if (e.button === 1) recordResultOpen(r.url, r.title || '*title*');
                           }}
                         >
                           <ResultFavicon
@@ -2574,17 +2529,19 @@
                             class="result-url-text font-inter min-w-0 overflow-hidden text-xs text-ellipsis whitespace-nowrap md:text-sm"
                             title={r.url}
                           >
-                            {#if r.domain}<span class="result-domain font-bold">{r.domain}</span
-                              >{/if}<span class="result-path"
-                              >{displayResultPath(r.url, r.domain)}</span
-                            >
+                            {#if r.domain}<span class="result-domain font-bold">
+                                {r.domain}
+                              </span>{/if}<span class="result-path">
+                              {displayResultPath(r.url, r.domain)}
+                            </span>
                           </span>
                           {#if updated && updated > 0}
                             <span
                               aria-hidden="true"
                               class="font-inter text-text-brand-muted/60 shrink-0 text-xs md:text-sm"
-                              >·</span
                             >
+                              ·
+                            </span>
                             <time
                               class="font-inter shrink-0 text-xs whitespace-nowrap md:text-sm"
                               datetime={new Date(updated * 1000).toISOString()}
@@ -2593,12 +2550,13 @@
                               {formatRelativeTime(updated, true)}
                             </time>
                           {/if}
-                          {#if !disablePreviews}
+                          {#if previewState.available}
                             <span
                               aria-hidden="true"
                               class="font-inter text-text-brand-muted/60 shrink-0 text-xs md:text-sm"
-                              >·</span
                             >
+                              ·
+                            </span>
                             <Button
                               data-readable
                               variant="link"
@@ -2664,10 +2622,10 @@
                       pinned={r.isPinned}
                       historyResult={r.isHistoryResult}
                       canWrite={config.canWrite}
-                      onForget={() => sendQuery(query)}
-                      onDelete={r.isPinned || !config.canWrite
+                      onForget={() => sendQuery()}
+                      onDelete={!r.id || r.isPinned || !canDeleteByID
                         ? undefined
-                        : () => deleteResult(r.url)}
+                        : () => requestDelete(r)}
                       {removeResult}
                       {removeResultsByDomain}
                     />
@@ -2708,7 +2666,7 @@
                 </div>
               </section>
             {/if}
-            {#if !searchPending && (hasMore || loadingMoreForQuery)}
+            {#if !searchPending && hasMore}
               <div bind:this={sentinelEl} class="flex items-center justify-center py-4">
                 <span class="font-inter text-text-brand-muted text-sm">Loading more…</span>
               </div>
@@ -2850,58 +2808,78 @@
           <Kbd
             bind:ref={kbdEl}
             class="bg-muted-surface border-border-brand-muted font-fira text-text-brand-secondary rounded-none border-[2px] px-2 py-0.5 text-xs font-semibold"
-            >{part.value}</Kbd
           >
+            {part.value}
+          </Kbd>
         {:else if part.type === 'hotkey'}
           {#if hotkeyByAction[part.action]}
             <Kbd
               bind:ref={kbdEl}
               class="bg-muted-surface border-border-brand-muted font-fira text-text-brand-secondary rounded-none border-[2px] px-2 py-0.5 text-xs font-semibold"
-              >{hotkeyByAction[part.action]}</Kbd
             >
+              {hotkeyByAction[part.action]}
+            </Kbd>
           {/if}
         {:else if part.type === 'code'}
           <code
             class="bg-muted-surface border-border-brand-muted font-fira text-text-brand-secondary rounded-none border-[2px] px-2 py-0.5 font-semibold"
-            >{part.value}</code
           >
+            {part.value}
+          </code>
         {:else if part.type === 'link'}
           <a href={part.href} class="text-nogon-indigo hover:underline">{part.value}</a>
         {/if}
       {/each}
     </div>
 
-    {#if recentSearches.length > 0}
-      <section
-        class="home-recents flex w-full max-w-[900px] shrink-0 flex-col gap-2"
-        aria-labelledby="recent-searches-title"
-      >
-        <h2
-          id="recent-searches-title"
-          class="font-inter text-text-brand-secondary flex items-center gap-2 text-sm font-semibold"
+    {#snippet homeSearches(searches: string[], pinned: boolean)}
+      {#if searches.length > 0}
+        {@const title = pinned ? 'Pinned searches' : 'Recent searches'}
+        {@const titleId = pinned ? 'pinned-searches-title' : 'recent-searches-title'}
+        {@const Icon = pinned ? Pin : History}
+        {@const PinAction = pinned ? PinOff : Pin}
+        <section
+          class="home-recents flex w-full max-w-[900px] shrink-0 flex-col gap-2"
+          aria-labelledby={titleId}
         >
-          <History class="text-nogon-indigo size-4" />
-          Recent searches
-        </h2>
-        <div class="flex flex-wrap items-center justify-center gap-2">
-          {#each recentSearches.slice(0, 8) as search, i}
-            {@const chip = chipColors[i % chipColors.length]}
-            <div
-              class="flex max-w-full min-w-0 items-stretch border-[2px] shadow-[2px_2px_0_var(--brutal-shadow)] {chip.border} {chip.bg}"
-            >
-              <button
-                type="button"
-                class="font-inter max-w-80 min-w-0 cursor-pointer truncate px-3 py-1.5 text-left text-sm font-semibold transition-colors hover:bg-black/5 dark:hover:bg-white/5 {chip.text}"
-                title={search}
-                onclick={() => clickChip(search)}
+          <h2
+            id={titleId}
+            class="font-inter text-text-brand-secondary flex items-center gap-2 text-sm font-semibold"
+          >
+            <Icon class="text-nogon-indigo size-4" />
+            {title}
+          </h2>
+          <div class="flex flex-wrap items-center justify-center gap-2">
+            {#each searches as search, i (search)}
+              {@const chip = chipColors[i % chipColors.length]}
+              <div
+                class="flex max-w-full min-w-0 items-stretch border-[2px] shadow-[2px_2px_0_var(--brutal-shadow)] {chip.border} {chip.bg}"
               >
-                {search}
-              </button>
-            </div>
-          {/each}
-        </div>
-      </section>
-    {/if}
+                <button
+                  type="button"
+                  class="font-inter max-w-80 min-w-0 cursor-pointer truncate px-3 py-1.5 text-left text-sm font-semibold transition-colors hover:bg-black/5 dark:hover:bg-white/5 {chip.text}"
+                  title={search}
+                  onclick={() => clickChip(search)}
+                >
+                  {search}
+                </button>
+                <button
+                  type="button"
+                  aria-label={`${pinned ? 'Unpin' : 'Pin'} search: ${search}`}
+                  title={pinned ? 'Unpin search' : 'Pin search'}
+                  class="flex w-8 shrink-0 cursor-pointer items-center justify-center border-l border-current/30 hover:bg-black/5 dark:hover:bg-white/5 {chip.text}"
+                  onclick={() => setSearchPinned(search, !pinned)}
+                >
+                  <PinAction class="size-3.5" />
+                </button>
+              </div>
+            {/each}
+          </div>
+        </section>
+      {/if}
+    {/snippet}
+    {@render homeSearches(pinnedSearches, true)}
+    {@render homeSearches(recentUnpinnedSearches, false)}
 
     <HomeChat />
 
@@ -2947,9 +2925,9 @@
             <Globe class="text-nogon-indigo size-5 shrink-0" />
             <span class="min-w-0">
               <span class="font-outfit text-text-brand block font-bold">Install the extension</span>
-              <span class="font-inter text-text-brand-muted block text-xs"
-                >Capture pages as you browse</span
-              >
+              <span class="font-inter text-text-brand-muted block text-xs">
+                Capture pages as you browse
+              </span>
             </span>
             <ExternalLink class="text-text-brand-muted ml-auto size-3.5 shrink-0" />
           </a>
@@ -2961,9 +2939,9 @@
             <Link2 class="text-nogon-coral size-5 shrink-0" />
             <span class="min-w-0">
               <span class="font-outfit text-text-brand block font-bold">Add manually</span>
-              <span class="font-inter text-text-brand-muted block text-xs"
-                >Save a URL with optional title and content</span
-              >
+              <span class="font-inter text-text-brand-muted block text-xs">
+                Save a URL with optional title and content
+              </span>
             </span>
           </a>
 
@@ -2975,11 +2953,12 @@
           >
             <History class="text-nogon-teal size-5 shrink-0" />
             <span class="min-w-0">
-              <span class="font-outfit text-text-brand block font-bold">Import browser history</span
-              >
-              <span class="font-inter text-text-brand-muted block text-xs"
-                >Bring your previously visited pages</span
-              >
+              <span class="font-outfit text-text-brand block font-bold">
+                Import browser history
+              </span>
+              <span class="font-inter text-text-brand-muted block text-xs">
+                Bring your previously visited pages
+              </span>
             </span>
             <ExternalLink class="text-text-brand-muted ml-auto size-3.5 shrink-0" />
           </a>

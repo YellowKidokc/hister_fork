@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/asciimoo/nogon/logging"
 	"github.com/asciimoo/nogon/server/document"
 	"github.com/asciimoo/nogon/server/model"
 
@@ -60,13 +61,14 @@ func recordDocumentVisit(d *document.Document, at time.Time) {
 
 // deleteDocumentRecords removes the database records tied to a deleted
 // document: search history entries and recorded visits.
-func deleteDocumentRecords(url string, uid uint) {
+func deleteDocumentRecords(uid uint, url string) error {
 	if err := model.DeleteHistoryURL(uid, url); err != nil {
-		log.Warn().Err(err).Str("url", url).Msg("failed to delete history for deleted document")
+		return err
 	}
 	if err := model.DeleteVisits(url, uid); err != nil {
-		log.Warn().Err(err).Str("url", url).Msg("failed to delete visits for deleted document")
+		log.Warn().Err(err).Str("url", logging.URL(url)).Msg("failed to delete visits for deleted document")
 	}
+	return nil
 }
 
 func serveVisits(c *webContext) {

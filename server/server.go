@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/asciimoo/nogon/config"
+	"github.com/asciimoo/nogon/logging"
 	"github.com/asciimoo/nogon/server/indexer"
 	"github.com/asciimoo/nogon/server/model"
 	"github.com/asciimoo/nogon/server/static"
@@ -66,20 +67,21 @@ func (lrw *loggingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) 
 }
 
 type webContext struct {
-	Request       *http.Request
-	Response      http.ResponseWriter
-	Config        *config.Config
-	Indexer       *indexer.Indexer
-	nonce         string
-	csrf          string
-	UserID        uint
-	Username      string
-	IsAdmin       bool
-	Authenticated bool
-	settingsActor configurationActor
-	userRules     *config.Rules
-	reloader      *configReloader
-	releaseConfig func()
+	Request        *http.Request
+	Response       http.ResponseWriter
+	Config         *config.Config
+	Indexer        *indexer.Indexer
+	nonce          string
+	csrf           string
+	UserID         uint
+	Username       string
+	IsAdmin        bool
+	Authenticated  bool
+	settingsActor  configurationActor
+	userRules      *config.Rules
+	reloader       *configReloader
+	configRevision string
+	releaseConfig  func()
 }
 
 func (c *webContext) effectiveRules() *config.Rules {
@@ -148,7 +150,7 @@ func recParseStaticFiles(entries []iofs.DirEntry, dir, baseDir string) error {
 // Listen owns idx and the database connection until the server stops. Reloads
 // close and recreate runtime components after active requests have drained.
 func Listen(ctx context.Context, cfg *config.Config, idx *indexer.Indexer, overrides ...config.Override) error {
-	return listenRuntime(ctx, cfg, idx, overrides...)
+	return ListenWithReady(ctx, cfg, idx, nil, overrides...)
 }
 
 func newListener(cfg config.Server) (net.Listener, error) {
@@ -165,20 +167,22 @@ func createHandler(cfg *config.Config, idx *indexer.Indexer, h func(*webContext)
 	return func(w http.ResponseWriter, r *http.Request) {
 		requestConfig := cfg
 		var reloader *configReloader
+		var revision string
 		release := func() {}
 		if len(reloaders) > 0 {
 			reloader = reloaders[0]
-			requestConfig, release = reloader.beginRequest(r)
+			requestConfig, revision, release = reloader.beginRequest(r)
 			defer release()
 		}
 		c := &webContext{
-			Request:       r,
-			Response:      w,
-			Config:        requestConfig,
-			Indexer:       idx,
-			nonce:         rand.Text(),
-			reloader:      reloader,
-			releaseConfig: release,
+			Request:        r,
+			Response:       w,
+			Config:         requestConfig,
+			Indexer:        idx,
+			nonce:          rand.Text(),
+			reloader:       reloader,
+			configRevision: revision,
+			releaseConfig:  release,
 		}
 		if requestConfig.App.UserHandling {
 			populateUserContext(c)
@@ -392,6 +396,17 @@ func submittedDocumentUserID(c *webContext) uint {
 	return targetUserID(c)
 }
 
+// A token must have authenticated the request itself. Cookie and browser
+// headers keep the request on the existing session and origin checks.
+func (c *webContext) isTokenOnlyRequest() bool {
+	h := c.Request.Header
+	return c.settingsActor.token != [32]byte{} &&
+		len(h.Values("Cookie")) == 0 &&
+		len(h.Values("Origin")) == 0 &&
+		len(h.Values("Referer")) == 0 &&
+		len(h.Values("Sec-Fetch-Site")) == 0
+}
+
 func withCSRF(handler endpointHandler) endpointHandler {
 	return func(c *webContext) {
 		// Allow requests coming from the command line
@@ -421,6 +436,10 @@ func withCSRF(handler endpointHandler) endpointHandler {
 		origin := c.Request.Header.Get("Origin")
 		safeRequest := c.Config.IsSameHost(origin) || origin == "same-origin"
 		if method != http.MethodGet && method != http.MethodHead && !safeRequest {
+			if c.isTokenOnlyRequest() {
+				handler(c)
+				return
+			}
 			sToken, ok := session.Values[tokName].(string)
 			if !ok {
 				http.Error(c.Response, errCSRFMismatch.Error(), http.StatusForbidden)
@@ -462,6 +481,6 @@ func withLogging(h http.Handler) http.Handler {
 		start := time.Now()
 		lrw := &loggingResponseWriter{w, http.StatusOK}
 		h.ServeHTTP(lrw, r)
-		log.Info().Str("Method", r.Method).Int("Status", lrw.statusCode).Dur("LoadTimeMS", time.Since(start)).Str("URL", r.RequestURI).Msg("WEB")
+		log.Info().Str("Method", r.Method).Int("Status", lrw.statusCode).Dur("LoadTimeMS", time.Since(start)).Str("URL", logging.URL(r.RequestURI)).Msg("WEB")
 	})
 }

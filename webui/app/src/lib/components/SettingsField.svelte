@@ -8,8 +8,11 @@
   import {
     canEditSetting,
     choiceLabel,
+    draftSettingValue,
     sourceLabel,
     type SettingField,
+    type SettingCondition,
+    type SettingSchema,
     type SettingValue,
     type SettingEdit,
     type SettingItemEditor,
@@ -19,7 +22,10 @@
   let {
     field,
     active,
+    available = true,
     edit,
+    inputEdit = edit,
+    isAvailable,
     conflict,
     errors = [],
     disabled = false,
@@ -35,7 +41,10 @@
   }: {
     field: SettingField;
     active: SettingValue;
+    available?: boolean;
     edit?: SettingEdit;
+    inputEdit?: SettingEdit;
+    isAvailable: (condition?: SettingCondition) => boolean;
     conflict?: string;
     errors?: string[];
     disabled?: boolean;
@@ -50,30 +59,41 @@
     onEdit: (edit: SettingEdit | undefined) => void;
   } = $props();
   let sourceOpen = $state(false);
-  const editable = $derived(!preview && canEditSetting(field, active));
+  const readOnly = $derived(preview || !canEditSetting(field, active));
+  const editable = $derived(available && !readOnly);
+  function visibleObjectSchema(schema: SettingSchema) {
+    if (schema?.type !== 'object' || !Array.isArray(schema.properties)) return schema;
+    return {
+      ...schema,
+      properties: schema.properties.filter((property) => isAvailable(property.available_when)),
+    };
+  }
+  const inputSchema = $derived(
+    field.schema.type === 'list' || field.schema.type === 'dictionary'
+      ? { ...field.schema, items: visibleObjectSchema(field.schema.items) }
+      : visibleObjectSchema(field.schema),
+  );
   const collection = $derived(
-    field.schema.type === 'dictionary' ||
-      (field.schema.type === 'list' && field.schema.items?.type === 'object')
-      ? { ...field, schema: field.schema }
+    inputSchema.type === 'dictionary' ||
+      (inputSchema.type === 'list' && inputSchema.items?.type === 'object')
+      ? { ...field, schema: inputSchema }
       : null,
   );
   const directories = $derived(
     !editable &&
       field.path === 'indexer.directories' &&
-      field.schema.type === 'list' &&
-      field.schema.items?.type === 'object' &&
-      Array.isArray(field.schema.items.properties) &&
-      field.schema.sensitivity === 'none' &&
+      inputSchema.type === 'list' &&
+      inputSchema.items?.type === 'object' &&
+      Array.isArray(inputSchema.items.properties) &&
+      inputSchema.sensitivity === 'none' &&
       (Array.isArray(active.value) || active.value === null)
       ? {
           values: (active.value ?? []) as Record<string, unknown>[],
-          properties: field.schema.items.properties,
+          properties: inputSchema.items.properties,
         }
       : undefined,
   );
-  const value = $derived(
-    edit?.action === 'set' ? edit.value : edit?.action === 'reset' ? field.default : active.value,
-  );
+  const value = $derived(draftSettingValue(field, active, inputEdit));
   const id = $derived(`${preview ? 'pending' : 'setting'}-${field.path}`);
   const description = $derived(
     `${id}-description${edit ? ` ${id}-status` : ''}${errors.length ? ` ${id}-errors` : ''}${conflict ? ` ${id}-conflict` : ''}`,
@@ -98,6 +118,8 @@
     if (value === undefined || value === null) return 'Not available';
     if (value === '') return 'Empty';
     if (typeof value === 'boolean') return value ? 'Enabled' : 'Disabled';
+    if (typeof value === 'number' && field.schema.control === 'number' && field.schema.unit)
+      return `${value} ${field.schema.unit}`;
     if (
       Array.isArray(value) &&
       field.schema.type === 'list' &&
@@ -112,7 +134,10 @@
 </script>
 
 <section
+  id={`${id}-row`}
+  tabindex="-1"
   aria-label={preview ? `Pending ${field.label}` : field.label}
+  aria-describedby={errors.length ? `${id}-errors` : undefined}
   class="border-border-brand-muted grid gap-x-8 gap-y-3 border-b px-4 py-4 last:border-b-0 md:px-6 lg:grid-cols-[minmax(0,1fr)_minmax(0,24rem)] {edit
     ? 'bg-nogon-indigo/5'
     : ''}"
@@ -127,23 +152,24 @@
           this={editable ? 'label' : 'span'}
           for={editable ? id : undefined}
           class="font-inter text-text-brand min-w-0 text-sm font-medium break-words"
-          >{field.label}</svelte:element
         >
+          {field.label}
+        </svelte:element>
         <Tooltip.Provider delayDuration={0}>
           <Tooltip.Root bind:open={sourceOpen} disableCloseOnTriggerClick>
             <Tooltip.Trigger
               type="button"
-              aria-label={`${active.source.locked ? 'Locked: ' : !editable ? 'Read only: ' : ''}Source information for ${field.label}`}
+              aria-label={`${active.source.locked ? 'Locked: ' : readOnly ? 'Read only: ' : ''}Source information for ${field.label}`}
               onclick={() => (sourceOpen = true)}
               class="text-text-brand-muted hover:text-text-brand inline-flex h-8 shrink-0 cursor-pointer items-center justify-center gap-1.5 rounded-sm {active
-                .source.locked || !editable
+                .source.locked || readOnly
                 ? 'px-1 text-xs'
                 : 'w-8'}"
             >
               {#if active.source.locked}
                 <Lock class="size-3.5" aria-hidden="true" />
                 Locked
-              {:else if !editable}
+              {:else if readOnly}
                 <Eye class="size-3.5" aria-hidden="true" />
                 Read only
               {:else}
@@ -182,16 +208,35 @@
         </div>
       {/if}
     </div>
-    <p id={`${id}-description`} class="text-text-brand-muted text-sm leading-relaxed">
-      {field.description}
-      {#if field.effect === 'reembed'}
-        <span class="mt-1 block">Reindex existing documents after changing this setting.</span>
-      {/if}
-    </p>
+    {#if available}<p
+        id={`${id}-description`}
+        class="text-text-brand-muted text-sm leading-relaxed"
+      >
+        {value === true && field.enabled_description
+          ? field.enabled_description
+          : field.description}
+        {#if field.path === 'indexer.pdf_parser.selected' && !preview}
+          <a
+            href="https://nogon.eu/docs/file-types#external-pdf-parser"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="text-nogon-indigo underline underline-offset-2"
+          >
+            PDF parser profile setup example
+          </a>
+        {/if}
+        {#if field.effect === 'reembed'}
+          <span class="mt-1 block">Reindex existing documents after changing this setting.</span>
+        {/if}
+      </p>{/if}
   </div>
   <div class="min-w-0 space-y-2 break-words {directories ? 'lg:col-span-2' : ''}">
     <div class="flex min-h-8 items-center lg:justify-end">
-      {#if field.schema.sensitivity !== 'none' && !editable}
+      {#if !available && field.available_when?.message}
+        <p id={`${id}-description`} class="text-text-brand-muted text-sm leading-relaxed">
+          {field.available_when?.message}
+        </p>
+      {:else if field.schema.sensitivity !== 'none' && !editable}
         <p {id} class="text-text-brand min-w-0 text-sm">
           {active.secret_present ? 'Value stored (hidden)' : 'No stored value'}
         </p>
@@ -280,7 +325,7 @@
         <SettingInput
           {id}
           label={field.label}
-          schema={field.schema}
+          schema={inputSchema}
           {value}
           {disabled}
           {description}
@@ -319,15 +364,19 @@
             variant="outline"
             size="sm"
             {disabled}
-            onclick={() => onEdit(undefined)}>Use current value</Button
+            onclick={() => onEdit(undefined)}
           >
+            Use current value
+          </Button>
           {#if editable && edit && field.schema.sensitivity === 'none'}<Button
               type="button"
               variant="outline"
               size="sm"
               {disabled}
-              onclick={() => onEdit(edit)}>Keep my edit</Button
-            >{/if}
+              onclick={() => onEdit(edit)}
+            >
+              Keep my edit
+            </Button>{/if}
         </div>
       </div>
     {/if}
@@ -353,8 +402,10 @@
                       : field.schema.sensitivity === 'none'
                         ? ''
                         : { action: 'clear' },
-              })}>Clear</Button
+              })}
           >
+            Clear
+          </Button>
         {/if}
         {#if active.source.web_selected}
           <Button
@@ -364,8 +415,10 @@
             class={actionClass}
             aria-label={`Reset ${field.label}`}
             disabled={disabled || edit?.action === 'reset'}
-            onclick={() => onEdit({ path: field.path, action: 'reset' })}>Reset</Button
+            onclick={() => onEdit({ path: field.path, action: 'reset' })}
           >
+            Reset
+          </Button>
         {/if}
         {#if edit}<Button
             type="button"
@@ -374,8 +427,10 @@
             class={actionClass}
             aria-label={`Undo ${field.label}`}
             {disabled}
-            onclick={() => onEdit(undefined)}>Undo</Button
-          >{/if}
+            onclick={() => onEdit(undefined)}
+          >
+            Undo
+          </Button>{/if}
       </div>
     {/if}
   </div>

@@ -21,6 +21,7 @@ import (
 	"github.com/asciimoo/nogon/files"
 	"github.com/asciimoo/nogon/files/extract"
 	"github.com/asciimoo/nogon/internal/youtubemedia"
+	"github.com/asciimoo/nogon/logging"
 	"github.com/asciimoo/nogon/server/document"
 	"github.com/asciimoo/nogon/server/extractor"
 	"github.com/asciimoo/nogon/server/indexer/querybuilder"
@@ -28,6 +29,7 @@ import (
 	"github.com/asciimoo/nogon/server/languages"
 	"github.com/asciimoo/nogon/server/metrics"
 	"github.com/asciimoo/nogon/server/model"
+	"github.com/asciimoo/nogon/server/types"
 	"github.com/asciimoo/nogon/server/vectorstore"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -170,33 +172,12 @@ func (q *Query) ScopeToUser(userID uint) {
 	q.userScoped = true
 }
 
-// TermCount and RangeCount are the shape of facet buckets returned by Search
-// when Query.Facets is true.
-type TermCount struct {
-	Term  string `json:"term"`
-	Count int    `json:"count"`
-	Label string `json:"label,omitempty"`
-}
-
-type RangeCount struct {
-	Name  string `json:"name"`
-	Count int    `json:"count"`
-}
-
-// TermFacet holds the top-N terms for one named facet together with the count
-// of documents that matched terms outside the top-N (Other).
-type TermFacet struct {
-	Terms []TermCount `json:"terms,omitempty"`
-	Other int         `json:"other,omitempty"`
-}
-
-type FacetsResult struct {
-	// Terms maps each term-facet name (e.g. "domains", "languages") to its
-	// result. Adding a new term facet only requires a new AddFacet call; no
-	// struct change is needed.
-	Terms         map[string]TermFacet `json:"terms,omitempty"`
-	DateHistogram []RangeCount         `json:"date_histogram,omitempty"`
-}
+type (
+	TermCount    = types.TermCount
+	RangeCount   = types.RangeCount
+	TermFacet    = types.TermFacet
+	FacetsResult = types.FacetsResult
+)
 
 func addFacets(req *bleve.SearchRequest, sizes map[string]int) {
 	facetSize := func(definition searchschema.FacetDefinition) int {
@@ -900,13 +881,13 @@ func (idx *Indexer) reindex(ctx context.Context, basePath string, rules *config.
 				origUpdated := d.Updated
 				if err := tmpIdx.processDocument(ctx, d); err != nil {
 					if errors.Is(err, document.ErrSensitiveContent) {
-						log.Warn().Err(err).Str("URL", d.URL).Msg("Skipping document, sensitive content")
+						log.Warn().Err(err).Str("URL", logging.URL(d.URL)).Msg("Skipping document, sensitive content")
 						continue
 					} else if errors.Is(err, extractor.ErrNoExtractor) {
-						log.Warn().Err(err).Str("URL", d.URL).Msg("Skipping document, can't extract content")
+						log.Warn().Err(err).Str("URL", logging.URL(d.URL)).Msg("Skipping document, can't extract content")
 						continue
 					} else if errors.Is(err, extractor.ErrExtractorAbort) {
-						log.Warn().Err(err).Str("URL", d.URL).Msg("Skipping document, extractor aborted")
+						log.Warn().Err(err).Str("URL", logging.URL(d.URL)).Msg("Skipping document, extractor aborted")
 						continue
 					} else if errors.Is(err, document.ErrReadFile) {
 						log.Warn().Err(err).Str("Path", d.URL).Msg("Skipping document, can't read file")
@@ -1928,7 +1909,7 @@ func (i *Indexer) Delete(id string) error {
 	return nil
 }
 
-func (i *Indexer) DeleteByQuery(text string, userID *uint, onDelete func(url string, userID uint)) (int, error) {
+func (i *Indexer) DeleteByQuery(text string, userID *uint, beforeDelete func(userID uint, url string) error) (int, error) {
 	q, err := documentMutationQuery(text, userID)
 	if err != nil {
 		return 0, err
@@ -1953,24 +1934,24 @@ func (i *Indexer) DeleteByQuery(text string, userID *uint, onDelete func(url str
 		if n == 0 {
 			break
 		}
+		// Clear associated history first so a cleanup failure leaves the documents available for retry.
+		if beforeDelete != nil {
+			for _, h := range res.Hits {
+				url, _ := h.Fields["url"].(string)
+				uid, _ := h.Fields["user_id"].(float64)
+				if url != "" {
+					if err := beforeDelete(uint(uid), url); err != nil {
+						return count, err
+					}
+				}
+			}
+		}
 		batch := newMultiBatch(i)
 		for _, h := range res.Hits {
 			batch.Delete(h.ID)
 		}
 		if err := batch.Save(); err != nil {
 			return count, err
-		}
-		if onDelete != nil {
-			for _, h := range res.Hits {
-				url, _ := h.Fields["url"].(string)
-				uid := uint(0)
-				if u, ok := h.Fields["user_id"].(float64); ok {
-					uid = uint(u)
-				}
-				if url != "" {
-					onDelete(url, uid)
-				}
-			}
 		}
 		count += n
 		searchAfter = res.Hits[n-1].Sort

@@ -3,7 +3,6 @@ package server
 import (
 	"bytes"
 	"context"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
@@ -28,6 +27,7 @@ import (
 	"github.com/asciimoo/nogon/config"
 	"github.com/asciimoo/nogon/files"
 	"github.com/asciimoo/nogon/internal/youtubemedia"
+	"github.com/asciimoo/nogon/logging"
 	"github.com/asciimoo/nogon/server/document"
 	"github.com/asciimoo/nogon/server/extractor"
 	"github.com/asciimoo/nogon/server/extractor/sdk"
@@ -68,8 +68,12 @@ var ws = websocket.Upgrader{
 }
 
 func registerEndpoints(cfg *config.Config, idx *indexer.Indexer, overrides ...config.Override) http.Handler {
+	return newConfigReloader(cfg, overrides).registerEndpoints(idx)
+}
+
+func (reloader *configReloader) registerEndpoints(idx *indexer.Indexer) http.Handler {
+	cfg := reloader.cfg
 	mux := http.NewServeMux()
-	reloader := &configReloader{current: cfg, overrides: overrides, revision: rand.Text()}
 	tokenAuth := cfg.App.AccessToken != ""
 	userHandling := cfg.App.UserHandling
 
@@ -435,8 +439,8 @@ func serveConfig(c *webContext) {
 		Username             string                    `json:"username,omitempty"`
 		UserID               uint                      `json:"userId,omitempty"`
 		SemanticEnabled      bool                      `json:"semanticEnabled"`
-		SemanticWeight       float64                   `json:"semanticWeight,omitempty"`
-		SimilarityThreshold  float64                   `json:"similarityThreshold,omitempty"`
+		SemanticWeight       float64                   `json:"semanticWeight"`
+		SimilarityThreshold  float64                   `json:"similarityThreshold"`
 		OAuthProviders       []string                  `json:"oauthProviders,omitempty"`
 		OAuthOnly            bool                      `json:"oauthOnly,omitempty"`
 		DisablePreviews      bool                      `json:"disablePreviews,omitempty"`
@@ -803,7 +807,7 @@ func serveVersions(c *webContext) {
 	}
 	versions, err := model.GetDocumentVersions(u, doc.UserID)
 	if err != nil {
-		log.Error().Err(err).Str("url", u).Msg("failed to get document versions")
+		log.Error().Err(err).Str("url", logging.URL(u)).Msg("failed to get document versions")
 		serve500(c)
 		return
 	}
@@ -852,11 +856,11 @@ func serveAdd(c *webContext) {
 			return
 		}
 		if errors.Is(err, document.ErrSensitiveContent) {
-			log.Warn().Str("URL", d.URL).Msg("rejected document: sensitive content")
+			log.Warn().Str("URL", logging.URL(d.URL)).Msg("rejected document: sensitive content")
 			http.Error(c.Response, document.ErrSensitiveContent.Error(), http.StatusUnprocessableEntity)
 			return
 		}
-		log.Error().Err(err).Str("URL", d.URL).Msg("failed to create index")
+		log.Error().Err(err).Str("URL", logging.URL(d.URL)).Msg("failed to create index")
 		serve500(c)
 		return
 	}
@@ -867,7 +871,7 @@ func serveAdd(c *webContext) {
 			htmlDiff, textDiff := computeDocumentDiff(existingDoc, newDoc)
 			if htmlDiff != "" || textDiff != "" {
 				if err := model.SaveDocumentVersion(newDoc.URL, newDoc.UserID, htmlDiff, textDiff); err != nil {
-					log.Warn().Err(err).Str("url", newDoc.URL).Msg("failed to save document version")
+					log.Warn().Err(err).Str("url", logging.URL(newDoc.URL)).Msg("failed to save document version")
 				}
 			}
 		}
@@ -918,11 +922,11 @@ func serveAddPDF(c *webContext) {
 			return
 		}
 		if errors.Is(err, document.ErrSensitiveContent) {
-			log.Warn().Str("URL", d.URL).Msg("rejected pdf document: sensitive content")
+			log.Warn().Str("URL", logging.URL(d.URL)).Msg("rejected pdf document: sensitive content")
 			http.Error(c.Response, document.ErrSensitiveContent.Error(), http.StatusUnprocessableEntity)
 			return
 		}
-		log.Error().Err(err).Str("URL", d.URL).Msg("failed to index pdf")
+		log.Error().Err(err).Str("URL", logging.URL(d.URL)).Msg("failed to index pdf")
 		serve500(c)
 		return
 	}
@@ -950,7 +954,7 @@ func serveUpdateLabel(c *webContext) {
 	}
 	doc.Label = req.Label
 	if err := c.Indexer.Save(doc); err != nil {
-		log.Error().Err(err).Str("url", req.URL).Msg("failed to save label")
+		log.Error().Err(err).Str("url", logging.URL(req.URL)).Msg("failed to save label")
 		serve500(c)
 		return
 	}
@@ -1001,7 +1005,7 @@ func serveUpdateDocuments(c *webContext) {
 	if !req.DryRun {
 		for _, change := range result.OwnershipChanges {
 			if err := model.MoveDocumentVersions(change.URL, change.FromUserID, change.ToUserID); err != nil {
-				log.Warn().Err(err).Str("url", change.URL).Msg("failed to move document versions to the new owner")
+				log.Warn().Err(err).Str("url", logging.URL(change.URL)).Msg("failed to move document versions to the new owner")
 			}
 			if err := model.MoveVisits(change.URL, change.FromUserID, change.ToUserID); err != nil {
 				log.Warn().Err(err).Msg("failed to move document visits to the new owner")
@@ -1298,8 +1302,8 @@ func validatePatterns(patterns []string) error {
 
 func serveRules(c *webContext) {
 	m := c.Request.Method
-	rules := c.effectiveRules()
 	if m == http.MethodGet {
+		rules := c.effectiveRules()
 		type rulesResponse struct {
 			Allow      []string          `json:"allow"`
 			Skip       []string          `json:"skip"`
@@ -1337,55 +1341,53 @@ func serveRules(c *webContext) {
 	if !parseRequestForm(c) {
 		return
 	}
-	f := c.Request.PostForm
-	type ruleUpdate struct {
-		patterns []string
-		target   **config.Rule
-	}
-	updates := make([]ruleUpdate, 0, 4)
-	for _, field := range []struct {
-		label  string
-		target **config.Rule
-	}{
-		{label: "allow", target: &rules.Allow},
-		{label: "skip", target: &rules.Skip},
-		{label: "priority", target: &rules.Priority},
-		{label: "versioning", target: &rules.Versioning},
-	} {
-		if !f.Has(field.label) {
-			continue
+	c.updateRules(func(rules *config.Rules) bool {
+		for _, field := range []struct {
+			name   string
+			target **config.Rule
+		}{
+			{"allow", &rules.Allow},
+			{"skip", &rules.Skip},
+			{"priority", &rules.Priority},
+			{"versioning", &rules.Versioning},
+		} {
+			if !c.Request.PostForm.Has(field.name) {
+				continue
+			}
+			patterns := uniqueStrings(strings.Fields(c.Request.PostForm.Get(field.name)))
+			if err := validatePatterns(patterns); err != nil {
+				http.Error(c.Response, fmt.Sprintf("%s: %v", field.name, err), http.StatusBadRequest)
+				return false
+			}
+			*field.target = &config.Rule{ReStrs: patterns}
 		}
-		patterns := uniqueStrings(strings.Fields(f.Get(field.label)))
-		if err := validatePatterns(patterns); err != nil {
-			http.Error(c.Response, fmt.Sprintf("%s: %s", field.label, err.Error()), http.StatusBadRequest)
-			return
+		return true
+	})
+}
+
+// Rule writes hold the reloader lock from user lookup through publication.
+// The edit returns false if it has already sent an error to the caller.
+func (c *webContext) updateRules(edit func(*config.Rules) bool) {
+	current := c.Config.Rules
+	save := c.Config.SetRules
+	if c.Config.App.UserHandling {
+		current = c.userRules
+		save = func(next *config.Rules) error {
+			return model.SaveUserRules(c.UserID, next)
 		}
-		updates = append(updates, ruleUpdate{patterns: patterns, target: field.target})
 	}
-	for _, update := range updates {
-		if *update.target == nil {
-			*update.target = &config.Rule{ReStrs: make([]string, 0)}
-		}
-		(*update.target).ReStrs = update.patterns
-	}
-	if err := rules.Compile(); err != nil {
-		log.Error().Err(err).Msg("failed to compile rules")
+	if current == nil {
 		serve500(c)
 		return
 	}
-	if c.Config.App.UserHandling {
-		if err := model.SaveUserRules(c.UserID, rules); err != nil {
-			log.Error().Err(err).Msg("failed to save user rules")
-			serve500(c)
-			return
-		}
-		c.userRules = rules
-	} else {
-		if err := c.Config.SaveRules(); err != nil {
-			log.Error().Err(err).Msg("failed to save rules")
-			serve500(c)
-			return
-		}
+	next := cloneRules(current)
+	if !edit(next) {
+		return
+	}
+	if err := save(next); err != nil {
+		log.Error().Err(err).Msg("failed to save rules")
+		serve500(c)
+		return
 	}
 	serve200(c)
 }
@@ -1626,7 +1628,7 @@ func servePreview(c *webContext) {
 				http.Error(c.Response, err.Error(), http.StatusBadRequest)
 				return
 			}
-			log.Warn().Err(err).Str("url", u).Msg("failed to generate preview")
+			log.Warn().Err(err).Str("url", logging.URL(u)).Msg("failed to generate preview")
 			serve500(c)
 			return
 		}
@@ -1956,51 +1958,25 @@ func serveAddAlias(c *webContext) {
 		serve200(c)
 		return
 	}
-	rules := c.effectiveRules()
-	rules.Aliases[keyword] = value
-	if c.Config.App.UserHandling {
-		if err := model.SaveUserRules(c.UserID, rules); err != nil {
-			log.Error().Err(err).Msg("failed to save user rules")
-			serve500(c)
-			return
-		}
-		c.userRules = rules
-	} else {
-		if err := c.Config.SaveRules(); err != nil {
-			log.Error().Err(err).Msg("failed to save rules")
-			serve500(c)
-			return
-		}
-	}
-	serve200(c)
+	c.updateRules(func(rules *config.Rules) bool {
+		rules.Aliases[keyword] = value
+		return true
+	})
 }
 
 func serveDeleteAlias(c *webContext) {
 	if !parseRequestForm(c) {
 		return
 	}
-	a := c.Request.PostForm.Get("alias")
-	rules := c.effectiveRules()
-	if _, ok := rules.Aliases[a]; !ok {
-		serve500(c)
-		return
-	}
-	delete(rules.Aliases, a)
-	if c.Config.App.UserHandling {
-		if err := model.SaveUserRules(c.UserID, rules); err != nil {
-			log.Error().Err(err).Msg("failed to save user rules")
+	alias := c.Request.PostForm.Get("alias")
+	c.updateRules(func(rules *config.Rules) bool {
+		if _, ok := rules.Aliases[alias]; !ok {
 			serve500(c)
-			return
+			return false
 		}
-		c.userRules = rules
-	} else {
-		if err := c.Config.SaveRules(); err != nil {
-			log.Error().Err(err).Msg("failed to save rules")
-			serve500(c)
-			return
-		}
-	}
-	serve200(c)
+		delete(rules.Aliases, alias)
+		return true
+	})
 }
 
 func serveDelete(c *webContext) {
@@ -2487,10 +2463,10 @@ func serveBatch(c *webContext) {
 				if errors.Is(err, indexer.ErrInvalidLanguage) {
 					results[i] = batchOpResult{Status: http.StatusBadRequest, Error: err.Error()}
 				} else if errors.Is(err, document.ErrSensitiveContent) {
-					log.Warn().Str("URL", op.URL).Msg("rejected document: sensitive content")
+					log.Warn().Str("URL", logging.URL(op.URL)).Msg("rejected document: sensitive content")
 					results[i] = batchOpResult{Status: http.StatusUnprocessableEntity, Error: document.ErrSensitiveContent.Error()}
 				} else {
-					log.Error().Err(err).Str("URL", op.URL).Msg("batch add error")
+					log.Error().Err(err).Str("URL", logging.URL(op.URL)).Msg("batch add error")
 					results[i] = batchOpResult{Status: http.StatusInternalServerError, Error: "internal error"}
 				}
 			} else {
@@ -2532,7 +2508,9 @@ func serveBatch(c *webContext) {
 
 	for id, u := range deletions {
 		if c.Indexer.GetByDocID(id) == nil {
-			deleteDocumentRecords(u, uid)
+			if err := deleteDocumentRecords(uid, u); err != nil {
+				log.Warn().Err(err).Str("url", logging.URL(u)).Msg("failed to delete history for batch deleted document")
+			}
 		}
 	}
 	for _, visit := range visits {
