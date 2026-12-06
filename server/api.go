@@ -1009,6 +1009,16 @@ func init() {
 			Description:  "Answer one user question with optional authorized indexed source excerpts",
 		},
 		{
+			Name:         "Suggest source inbox tags",
+			Path:         "/api/source-inbox/suggest",
+			Method:       POST,
+			CSRFRequired: true,
+			NoStore:      true,
+			BodyLimit:    func(*config.Config) int64 { return 16 << 10 },
+			Handler:      serveSourceInboxSuggestions,
+			Description:  "Suggest bookmark tags from metadata without fetching or indexing the page",
+		},
+		{
 			Name:         "Generate document summary",
 			Path:         "/api/document/summary",
 			Method:       POST,

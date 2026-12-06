@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Nogon",
-  "version": "0.34.0",
+  "version": "0.34.1",
   "description": "Your Own Search Engine",
   "icons": {
     "128": "assets/icons/icon128.png"
