@@ -132,6 +132,7 @@ async function fetchWithCookies(
   headers: Record<string, string>,
   body: BodyInit | undefined,
   cookieHeader: string,
+  redirect?: RequestRedirect,
 ): Promise<Response> {
   const requestHeaders = { ...headers };
   const hasCustomCookieHeader = Object.keys(requestHeaders).some(
@@ -145,6 +146,7 @@ async function fetchWithCookies(
     headers: requestHeaders,
     body,
     credentials: 'include',
+    redirect,
   });
 }
 
@@ -160,6 +162,7 @@ async function fetchAPI(
     method?: string;
     body?: unknown;
     formData?: Record<string, string>;
+    redirect?: RequestRedirect;
   } = {},
 ): Promise<Response> {
   const storedAuth = await getStoredAuth();
@@ -215,7 +218,7 @@ async function fetchAPI(
       }
       requestHeaders = { ...headers, 'X-Nogon-Public': '1', 'X-Hister-Public': '1' };
     }
-    return fetchWithCookies(url, method, requestHeaders, fetchBody, cookies);
+    return fetchWithCookies(url, method, requestHeaders, fetchBody, cookies, options.redirect);
   }
   const response = await send(cookieHeader);
   if (!unauthorizedStatuses.has(response.status)) {

@@ -19,6 +19,7 @@
     saveConnection,
   } from '../modules/settings';
   import { getTabPageURL } from '../modules/tabs';
+  import { listBookmarks, reminderKey, saveBookmark } from '../modules/source-inbox';
 
   let url = $state(DEFAULT_SERVER_URL);
   let accessToken = $state('');
@@ -34,6 +35,41 @@
   let sourceTabURL = $state('');
   let messageKey = $state(0); // to reappear message every time it is updated
   let pageLabel = $state('');
+  let activeTabTitle = $state('');
+  let canBookmark = $state(false);
+  let bookmarkNote = $state('');
+  let savingBookmark = $state(false);
+  let pendingReminder = $state(0);
+
+  async function saveForReview() {
+    if (!canBookmark || savingBookmark) return;
+    savingBookmark = true;
+    try {
+      await saveBookmark(sourceTabURL, activeTabTitle, bookmarkNote);
+      bookmarkNote = '';
+      setSuccessMessage('Saved to Source Inbox.');
+    } catch (error) {
+      setErrorMessage(error instanceof Error ? error.message : 'Could not save bookmark.');
+    } finally {
+      savingBookmark = false;
+    }
+  }
+
+  async function showInboxReminder() {
+    const reminder = (await chrome.storage.local.get(reminderKey))[reminderKey];
+    const today = new Date().toDateString();
+    if (!reminder?.enabled || reminder.shown === today) return;
+    const pending = (await listBookmarks()).filter((entry) => !entry.reviewed).length;
+    if (!pending) return;
+    await chrome.storage.local.set({ [reminderKey]: { enabled: true, shown: today } });
+    pendingReminder = pending;
+  }
+
+  function openInbox() {
+    void chrome.tabs.create({ url: chrome.runtime.getURL('options.html?view=inbox') });
+  }
+
+  void showInboxReminder().catch(() => {});
 
   function setMessage(mType, msg) {
     message = msg;
@@ -103,6 +139,8 @@
       chrome.tabs.query({ active: true, currentWindow: true }, async (tabs) => {
         if (!tabs?.length) return;
         const tab = tabs[0];
+        activeTabTitle = tab.title || '';
+        canBookmark = !tab.incognito && /^https?:\/\//i.test(tab.url || '');
         chrome.action.getBadgeText({ tabId: tab.id! }, (badgeText) => {
           if (badgeText === '!') {
             setErrorMessage('Failed to send page data to server');
@@ -492,6 +530,25 @@
         </Label>
         <Switch id="indexing" bind:checked={indexingEnabled} onCheckedChange={toggleIndexing} />
       </div>
+    </div>
+
+    <div class="border-brutal-border space-y-2 border-b-[3px] px-5 py-4">
+      {#if canBookmark}
+        <Label for="bookmark-note">Bookmark note (optional)</Label>
+        <Input id="bookmark-note" bind:value={bookmarkNote} maxlength={1000} />
+        <Button
+          variant="outline"
+          class="w-full border-amber-600 bg-amber-100 font-bold text-amber-950 hover:bg-amber-200"
+          onclick={saveForReview}
+          disabled={savingBookmark}>Save for review</Button
+        >
+      {/if}
+      <Button variant="ghost" class="w-full" onclick={openInbox}>Open Source Inbox</Button>
+      {#if pendingReminder}
+        <p class="text-sm" role="status">
+          {pendingReminder} awaiting review. Nothing was sent to AI.
+        </p>
+      {/if}
     </div>
 
     <!-- Reindex section -->

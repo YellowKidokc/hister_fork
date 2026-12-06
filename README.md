@@ -72,6 +72,11 @@ canonical document identities, duplicate detection, classification review, and
 Markdown export. Hister remains the full-text search engine underneath it.
 See [the first-slice setup and deployment guide](deploy/theophysics/README.md).
 
+## Browser extension Source Inbox
+
+Save bookmarks for explicit, optional AI tag review without crawling or indexing
+from the bookmark action. See the [inbox and update guide](webui/ext/README.md).
+
 ## Development
 
 Requirements are Go 1.26, npm, and a C compiler for CGO dependencies.
