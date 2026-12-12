@@ -39,7 +39,7 @@ test('changing the popup theme keeps connection edits private until Save', async
   await page.getByPlaceholder('Optional access token...').fill('draft-token');
   const theme = page.getByRole('button', { name: 'Toggle theme' });
   await theme.click();
-  await theme.getByText('Dark').waitFor();
+  await theme.getByText('Light').waitFor();
 
   await server.fill('https://saved.example');
   const saved = page.waitForResponse('https://saved.example/api/profile');
