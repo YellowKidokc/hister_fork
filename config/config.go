@@ -1001,7 +1001,7 @@ func CreateDefaultConfig() *Config {
 			Directory:              getDefaultDataDir(),
 			Title:                  "Nogon",
 			Subtitle:               "Your own search engine",
-			ColorScheme:            "automatic",
+			ColorScheme:            "dark",
 			SnippetLength:          300,
 			LogLevel:               "info",
 			LogFormat:              "text",

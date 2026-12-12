@@ -1,3 +1,4 @@
+import '../modules/theme-default';
 import '../app.css';
 import { mount } from 'svelte';
 import Popup from './Popup.svelte';
