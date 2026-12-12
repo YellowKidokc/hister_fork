@@ -55,17 +55,17 @@
       aria-label="Downloaded YouTube video"
     ></video>
     <div class="flex flex-wrap gap-2">
-      <Button size="sm" variant="outline" href={stream} download="youtube.mp4"
-        >Save video file</Button
-      >
-      <Button size="sm" variant="outline" disabled={busy} onclick={() => request('DELETE')}
-        >Remove local video</Button
-      >
+      <Button size="sm" variant="outline" href={stream} download="youtube.mp4">
+        Save video file
+      </Button>
+      <Button size="sm" variant="outline" disabled={busy} onclick={() => request('DELETE')}>
+        Remove local video
+      </Button>
     </div>
   {:else if available === false}
-    <Button size="sm" variant="outline" disabled={busy} onclick={() => request('POST')}
-      >Download video</Button
-    >
+    <Button size="sm" variant="outline" disabled={busy} onclick={() => request('POST')}>
+      Download video
+    </Button>
   {:else if !busy}
     <Button size="sm" variant="outline" onclick={() => request('HEAD')}>Check local video</Button>
   {/if}

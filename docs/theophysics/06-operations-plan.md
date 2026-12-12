@@ -6,7 +6,7 @@ Use logical mount names until read-only NAS inspection: `CORPUS_ROOT` (authorita
 
 Content layout `corpus/tenants/<tenant_uuid>/sha256/<aa>/<bb>/<fullhash>/<artifact-kind>` with safe server-generated segments. Store byte hash before optional compression; separately record physical encoding/hash if compressed/encrypted. Artifacts are immutable. Dedup within a tenant prevents hash-existence leakage; cross-tenant physical dedup is deferred. Logical job size counts referenced content; physical size counts unique stored bytes; reclaimable size counts only zero-reference, no-hold artifacts. Never couple Docker image lifecycle to corpus lifetime.
 
-RAM holds PostgreSQL shared buffers/OS cache, not sole durable job state. Start with PostgreSQL shared_buffers near 20–25% of RAM *allocated to PostgreSQL*, not all NAS memory; cap work_mem by concurrent query budget and measure before tuning. Default conservative worker concurrency: two ingestion tasks, one browser, one local AI; disk/memory pressure stops new work. NVMe may hold Bleve, active vector/HNSW indexes, temporary processing and PostgreSQL only when actual pools and durability support it. HDD Volume 1 holds originals, HTML, frozen text/Markdown, WARC when enabled, uploaded files, completed packets and receipts.
+RAM holds PostgreSQL shared buffers/OS cache, not sole durable job state. Start with PostgreSQL shared_buffers near 20–25% of RAM _allocated to PostgreSQL_, not all NAS memory; cap work_mem by concurrent query budget and measure before tuning. Default conservative worker concurrency: two ingestion tasks, one browser, one local AI; disk/memory pressure stops new work. NVMe may hold Bleve, active vector/HNSW indexes, temporary processing and PostgreSQL only when actual pools and durability support it. HDD Volume 1 holds originals, HTML, frozen text/Markdown, WARC when enabled, uploaded files, completed packets and receipts.
 
 Do not assume Hister has a supported independent preview mount; its native datastore is under its data directory. Initially preserve native layout. Authoritative archive independently lives on HDD; duplicated previews can remain with Hister. Move/split native storage only through a tested supported path/adapter in a later coding task, not symlink surgery on a running NAS. A derived preview cache can be evicted only when retrievable or safely rebuildable; source archives are not cache.
 
@@ -62,28 +62,28 @@ Approve source list and limits; run 36-site pilot with visible measurements from
 
 ## Acceptance matrix — tests to implement, not results of this pass
 
-| Area | Required acceptance | Failure response |
-| --- | --- | --- |
-| Source transaction | kill at every durable boundary; blob orphan reclaimed after grace, accepted source never lost | block phase 1; repair outbox/ack before adding AI |
-| Replay/idempotency | same key/body returns same result; conflicting body 409; duplicate delivery yields one version and mapping | block rollout; unique constraints and adapter ack |
-| Lease recovery | two workers cannot complete one logical stage; stale token cannot commit; restart reclaims expired lease | block orchestration |
-| Hister projection | skip acknowledged distinctly; version/user matches; reconcile drift; full-text works without embeddings | no searchable claim until verified |
-| Tenant/ACL | lexical, vector, facets, snippets, MCP, exports, receipts, SSE and caches cannot cross scopes | release blocker; deny/fix affected path |
-| Crawl | seed insertion atomic; 2,000 URLs resumable; robots/delay/redirect scope enforced on each backend | pause execution, preserve error receipts |
-| Fetch sandbox | SSRF private/link-local/metadata IPv4+IPv6, DNS rebinding, redirect bypass and browser subrequests blocked | release blocker; deny egress |
-| Files | traversal, UNC, junction/symlink escape, renamed files, case and partial uploads tested | reject unsupported root mapping |
-| Extraction | exact quotes match frozen bytes; malformed encodings and OCR labeled; compound claims preserve qualifiers | abstain/quarantine; never repair quote by guessing |
-| Evidence | direction/types valid; repeats not independent; critical views survive search/export | block graph expansion |
-| Ranking | job/claim filters before top-k; no academic-only General; engagement changes only personal rank | disable faulty ranking component |
-| Deletion | preview stale on new ref/ACL; explicit confirmation; shared bytes retained; partial retry/undo recorded | invalidate plan or remain partial, no broad cascade |
-| Export | reproducible manifest; hand edit creates version/merge; no private link or active HTML leakage | fail export atomically |
-| Costs/idle | paid provider disabled by default, authorization/budget every request; activity cancels worker, unknown activity pauses | deny request, receipt no spend |
-| Categories | exact band boundaries, Unknown abstention, pinned human choices, multiple memberships without source copies; no canon/evidence/delete effect | block classification automation |
-| Archive | archive is separate from quarantine; shared references, cross-filesystem crash recovery and restore conflicts preserve hashes/identity | remain partial and retry, no overwrite |
-| Spreadsheet | URL-column preview, row attribution, formula/macro non-execution and per-row failures | reject unsupported formats explicitly |
-| Desktop | all screens share instance; upload/hash and reconnect conflicts; hostile page cannot call native bridge | block client release |
-| Restore | restore PostgreSQL+corpus+Hister config/mapping; rebuild Bleve/vector; apply tombstones before query | keep isolated; do not promote incomplete restore |
-| Upstream | frozen build, Go/race/browser, MCP envelope, crawler resume and PG integration on supported OS | hold fork update |
+| Area               | Required acceptance                                                                                                                          | Failure response                                    |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------- |
+| Source transaction | kill at every durable boundary; blob orphan reclaimed after grace, accepted source never lost                                                | block phase 1; repair outbox/ack before adding AI   |
+| Replay/idempotency | same key/body returns same result; conflicting body 409; duplicate delivery yields one version and mapping                                   | block rollout; unique constraints and adapter ack   |
+| Lease recovery     | two workers cannot complete one logical stage; stale token cannot commit; restart reclaims expired lease                                     | block orchestration                                 |
+| Hister projection  | skip acknowledged distinctly; version/user matches; reconcile drift; full-text works without embeddings                                      | no searchable claim until verified                  |
+| Tenant/ACL         | lexical, vector, facets, snippets, MCP, exports, receipts, SSE and caches cannot cross scopes                                                | release blocker; deny/fix affected path             |
+| Crawl              | seed insertion atomic; 2,000 URLs resumable; robots/delay/redirect scope enforced on each backend                                            | pause execution, preserve error receipts            |
+| Fetch sandbox      | SSRF private/link-local/metadata IPv4+IPv6, DNS rebinding, redirect bypass and browser subrequests blocked                                   | release blocker; deny egress                        |
+| Files              | traversal, UNC, junction/symlink escape, renamed files, case and partial uploads tested                                                      | reject unsupported root mapping                     |
+| Extraction         | exact quotes match frozen bytes; malformed encodings and OCR labeled; compound claims preserve qualifiers                                    | abstain/quarantine; never repair quote by guessing  |
+| Evidence           | direction/types valid; repeats not independent; critical views survive search/export                                                         | block graph expansion                               |
+| Ranking            | job/claim filters before top-k; no academic-only General; engagement changes only personal rank                                              | disable faulty ranking component                    |
+| Deletion           | preview stale on new ref/ACL; explicit confirmation; shared bytes retained; partial retry/undo recorded                                      | invalidate plan or remain partial, no broad cascade |
+| Export             | reproducible manifest; hand edit creates version/merge; no private link or active HTML leakage                                               | fail export atomically                              |
+| Costs/idle         | paid provider disabled by default, authorization/budget every request; activity cancels worker, unknown activity pauses                      | deny request, receipt no spend                      |
+| Categories         | exact band boundaries, Unknown abstention, pinned human choices, multiple memberships without source copies; no canon/evidence/delete effect | block classification automation                     |
+| Archive            | archive is separate from quarantine; shared references, cross-filesystem crash recovery and restore conflicts preserve hashes/identity       | remain partial and retry, no overwrite              |
+| Spreadsheet        | URL-column preview, row attribution, formula/macro non-execution and per-row failures                                                        | reject unsupported formats explicitly               |
+| Desktop            | all screens share instance; upload/hash and reconnect conflicts; hostile page cannot call native bridge                                      | block client release                                |
+| Restore            | restore PostgreSQL+corpus+Hister config/mapping; rebuild Bleve/vector; apply tombstones before query                                         | keep isolated; do not promote incomplete restore    |
+| Upstream           | frozen build, Go/race/browser, MCP envelope, crawler resume and PG integration on supported OS                                               | hold fork update                                    |
 
 ## Rollback and migration policy
 

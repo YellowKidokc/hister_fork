@@ -49,9 +49,9 @@
     <ol class="border-border-brand-muted my-2 ml-1 grid gap-1 border-l pl-3">
       {#each visits as visit (visit.id)}
         <li>
-          <time datetime={visit.visited_at}
-            >{formatTimestamp(Date.parse(visit.visited_at) / 1000)}</time
-          >
+          <time datetime={visit.visited_at}>
+            {formatTimestamp(Date.parse(visit.visited_at) / 1000)}
+          </time>
         </li>
       {/each}
     </ol>

@@ -24,11 +24,11 @@ capitalisation model automatically (downloads ~210 MB once):
 
 ## Files
 
-| File | What it does |
-|---|---|
-| `CLEAN_LIBRARY.bat` | the button — runs steps 1-3 |
-| `sort_by_channel.py` | loose files -> channel folders |
-| `clean_library.py` | transcripts -> Obsidian notes, skip list, zips |
+| File                   | What it does                                                           |
+| ---------------------- | ---------------------------------------------------------------------- |
+| `CLEAN_LIBRARY.bat`    | the button — runs steps 1-3                                            |
+| `sort_by_channel.py`   | loose files -> channel folders                                         |
+| `clean_library.py`     | transcripts -> Obsidian notes, skip list, zips                         |
 | `transcript_polish.py` | shared parsing/paragraph code (copy of the one next to the downloader) |
 
 To point it at a different library, edit the three `set` lines at the top of
