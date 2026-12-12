@@ -325,8 +325,8 @@ func TestManagedCommitRejectsExternalReplacement(t *testing.T) {
 }
 
 func TestManagedPersistenceRetainsRecoveryCopyOnRestoreFailure(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("Chmod does not enforce directory write permissions on Windows")
+	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+		t.Skip("Chmod does not enforce directory write permissions on Windows or for root")
 	}
 	dir := t.TempDir()
 	t.Setenv("HISTER_DATA_DIR", dir)

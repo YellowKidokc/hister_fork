@@ -1975,8 +1975,8 @@ func TestSettingsSaveRejectsInvalidDraftsAndDiskFailures(t *testing.T) {
 		}
 	}
 	t.Run("staging permission failure", func(t *testing.T) {
-		if runtime.GOOS == "windows" {
-			t.Skip("Chmod does not enforce directory write permissions on Windows")
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("Chmod does not enforce directory write permissions on Windows or for root")
 		}
 		if err := os.Chmod(cfg.App.Directory, 0o500); err != nil {
 			t.Fatal(err)
