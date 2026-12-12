@@ -36,12 +36,12 @@ One query can search the canonical NAS corpus and an explicitly selected desktop
 
 Versioned taxonomy supports independent facets, not one exclusive destination folder. Seed the following display terms with stable category UUIDs and machine slugs; name changes retain IDs:
 
-| Facet | Initial terms / records |
-| --- | --- |
-| Topic / framework | Master Equation; Axioms; Theophysics; Theology; Physics; Information; Consciousness; Moral Order; Grace and salvation |
-| Workflow / artifact role | Master Equation Namer; Lossless Summary; Stories; Evidence; Objections; Formalization |
-| Membership | Series membership; road membership, each with stable series/road IDs |
-| Review / lifecycle | Canon status (human-controlled); Inbox; Workbench; Archive |
+| Facet                    | Initial terms / records                                                                                               |
+| ------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| Topic / framework        | Master Equation; Axioms; Theophysics; Theology; Physics; Information; Consciousness; Moral Order; Grace and salvation |
+| Workflow / artifact role | Master Equation Namer; Lossless Summary; Stories; Evidence; Objections; Formalization                                 |
+| Membership               | Series membership; road membership, each with stable series/road IDs                                                  |
+| Review / lifecycle       | Canon status (human-controlled); Inbox; Workbench; Archive                                                            |
 
 “Master Equation Namer” and “Lossless Summary” have separate versioned output records, linked to source document/version and producing run; attaching a category does not claim those tasks have been completed. Evidence/Objections category membership describes intended use; it does not create or validate an evidence graph edge. Formalization category membership does not prove a theorem. Canon status remains a human decision. Archive is a lifecycle/storage command, not an automatically applied model tag. AI may suggest sensitive terms, but cannot execute canon changes, archive/move/purge or publication through classification.
 
@@ -53,12 +53,12 @@ The first slice implements deterministic user-selected categories plus proposal 
 
 Proposed configurable bands, with per-category calibrated probabilities rather than an unvalidated model's self-reported certainty:
 
-| Band | Initial numerical policy | Behavior when approved automation is enabled |
-| --- | --- | --- |
-| High | p >= 0.95, category-specific precision gate passed | apply reversible category assignment; log policy/model/input/version and confidence |
-| Medium | 0.80 <= p < 0.95, precision gate passed | apply provisional assignment and add visible review item; do not label human-approved |
-| Low | known category proposal below 0.80 | hold proposal in review queue; keep Inbox/Workbench fallback |
-| Unknown | missing/uncalibrated score, unsupported category, ambiguous/conflicting output or distribution drift | Inbox/Workbench with explicit abstention; no guessed category |
+| Band    | Initial numerical policy                                                                             | Behavior when approved automation is enabled                                          |
+| ------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------- |
+| High    | p >= 0.95, category-specific precision gate passed                                                   | apply reversible category assignment; log policy/model/input/version and confidence   |
+| Medium  | 0.80 <= p < 0.95, precision gate passed                                                              | apply provisional assignment and add visible review item; do not label human-approved |
+| Low     | known category proposal below 0.80                                                                   | hold proposal in review queue; keep Inbox/Workbench fallback                          |
+| Unknown | missing/uncalibrated score, unsupported category, ambiguous/conflicting output or distribution drift | Inbox/Workbench with explicit abstention; no guessed category                         |
 
 Scores at boundaries use the table exactly. A high raw language-model confidence without calibration is Unknown for automatic application. Freeze input/document version, taxonomy and policy version with every proposal. Store rationale, model/prompt version and producing-run receipt. Human corrections override machine assignments; a rerun cannot silently replace pinned manual choices. Conflicting assignments queue for review. Selecting categories never moves source bytes. Policy changes affect future decisions unless an explicit reclassification preview is accepted.
 
@@ -70,11 +70,11 @@ Exact duplicates require equal verified content SHA-256 and size. Group known oc
 
 ## Three mass actions
 
-| User action | Required behavior | Restoration |
-| --- | --- | --- |
-| Remove from search | hide or remove selected index projections; retain source bytes/identity/provenance; persist suppression so reconciliation does not reindex automatically | explicit re-enable/reindex with receipt |
-| Archive | user-previewed move or recoverable archive copy into approved `999_ARCHIVE`; retain UUID, hash, categories, provenance and original locator | restore verifies bytes and resolves destination conflicts without overwrite |
-| Permanent deletion | exact affected source/version/files/dependencies/unique reclaimable bytes; explicit actor-bound confirmation and item-level receipts | irreversible after bytes are purged; backup-retention scope disclosed |
+| User action        | Required behavior                                                                                                                                        | Restoration                                                                 |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| Remove from search | hide or remove selected index projections; retain source bytes/identity/provenance; persist suppression so reconciliation does not reindex automatically | explicit re-enable/reindex with receipt                                     |
+| Archive            | user-previewed move or recoverable archive copy into approved `999_ARCHIVE`; retain UUID, hash, categories, provenance and original locator              | restore verifies bytes and resolves destination conflicts without overwrite |
+| Permanent deletion | exact affected source/version/files/dependencies/unique reclaimable bytes; explicit actor-bound confirmation and item-level receipts                     | irreversible after bytes are purged; backup-retention scope disclosed       |
 
 Archive is distinct from 30-day deletion quarantine. `999_ARCHIVE` has no automatic expiry/purge. Default normal search excludes archived items, with an explicit include-archive filter; archived content remains available to authorized retrieval and restore. After archive, the archive artifact is the authoritative managed location; a redundant old managed copy is removed only if the accepted move plan permits it and every shared reference is accounted for. A copy-only archive plan keeps the current authority until a separate promotion, and reports redundant bytes honestly. Original external Windows/UNC files remain unchanged unless separately selected in an explicit native file-management plan.
 

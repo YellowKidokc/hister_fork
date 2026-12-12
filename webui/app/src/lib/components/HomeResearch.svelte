@@ -97,9 +97,9 @@
           onclick={() => onSearch(labelQuery(group.term))}
         >
           <span class="truncate">{group.term}</span>
-          <span class="text-text-brand-muted text-xs tabular-nums"
-            >{group.count.toLocaleString()}</span
-          >
+          <span class="text-text-brand-muted text-xs tabular-nums">
+            {group.count.toLocaleString()}
+          </span>
         </button>
       {/each}
     </div>

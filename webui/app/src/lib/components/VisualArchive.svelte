@@ -57,15 +57,15 @@
   <summary class="cursor-pointer font-medium">Visual archive</summary>
   {#if imageURL}
     <div class="my-2 flex flex-wrap gap-2">
-      <Button size="sm" variant="outline" href={imageURL} target="_blank" rel="noopener noreferrer"
-        >Open saved screenshot</Button
-      >
-      <Button size="sm" variant="outline" href={imageURL} download="nogon-visual-archive.jpg"
-        >Download screenshot</Button
-      >
-      <Button size="sm" variant="outline" disabled={busy} onclick={() => request('DELETE')}
-        >Delete screenshot</Button
-      >
+      <Button size="sm" variant="outline" href={imageURL} target="_blank" rel="noopener noreferrer">
+        Open saved screenshot
+      </Button>
+      <Button size="sm" variant="outline" href={imageURL} download="nogon-visual-archive.jpg">
+        Download screenshot
+      </Button>
+      <Button size="sm" variant="outline" disabled={busy} onclick={() => request('DELETE')}>
+        Delete screenshot
+      </Button>
     </div>
     <img
       class="mt-1 max-h-[30vh] max-w-full rounded object-contain"

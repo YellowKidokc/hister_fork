@@ -12,15 +12,15 @@ A proposed later General discovery blend uses retrieval 0.60, inspectability 0.1
 
 Personal relevance is a separate opt-in final ordering component bounded initially to a 10% rank influence; return its component and consent state. Opening, dwell, saving and usefulness judgments modify only the current principal's preferences. They must never update claim assessment, formal validity, source evidence strength, canon, other users or global profile weights. Short dwell does not establish low quality. Users can disable/reset personalization and replay impersonal ranking.
 
-| Profile | Explicit deviation from General | Guardrail |
-| --- | --- | --- |
-| General | source-diverse neutral discovery baseline | no venue hard filter; prestige zero; show missing evidence |
-| Academic | boost methods/data/citation traceability; optional academic document-type filter | no mandatory institutional publisher; independent reproducible work eligible |
-| Theology | boost theological topic and interpretation/primary-text matches | tradition tags editable; interpretation stays interpretation |
-| Physics | boost physical domain, mathematical assumptions and reproducible calculations | mathematical validity and empirical fit separate |
-| History | boost provenance, dates, primary sources and independent corroboration | chronology uncertainty and testimony limitations explicit |
-| Cross-domain | boost explicitly mapped structural correspondences | show analogy assumptions and known source dependence; convergence is not proof |
-| Canonization | surface review-ready material and defeaters for human decisions | no automatic canon; scope/authority/approver required |
+| Profile      | Explicit deviation from General                                                  | Guardrail                                                                      |
+| ------------ | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
+| General      | source-diverse neutral discovery baseline                                        | no venue hard filter; prestige zero; show missing evidence                     |
+| Academic     | boost methods/data/citation traceability; optional academic document-type filter | no mandatory institutional publisher; independent reproducible work eligible   |
+| Theology     | boost theological topic and interpretation/primary-text matches                  | tradition tags editable; interpretation stays interpretation                   |
+| Physics      | boost physical domain, mathematical assumptions and reproducible calculations    | mathematical validity and empirical fit separate                               |
+| History      | boost provenance, dates, primary sources and independent corroboration           | chronology uncertainty and testimony limitations explicit                      |
+| Cross-domain | boost explicitly mapped structural correspondences                               | show analogy assumptions and known source dependence; convergence is not proof |
+| Canonization | surface review-ready material and defeaters for human decisions                  | no automatic canon; scope/authority/approver required                          |
 
 Every preset derives from a pinned General version; persist only explicit differences and a resolved immutable definition/hash. User edits create a new version. Search receipts record exact profile/pipeline versions, filters, index generation and optional provider requests. A profile filter called approved is a placement filter, not a synonym for true.
 
@@ -50,16 +50,16 @@ Use 36 sites as the default target within David's 25–50 range, selected and ap
 
 Capture roughly three substantive pages per site initially, capped by approved robots/quotas. Include equations, quoted criticism, ambiguous dates, copied arguments, OCR/PDF, compound claims and disagreements. Freeze held-out adjudication samples before tuning. Two reviewers independently label at least 200 atomic claim candidates and 100 edges across at least 20 domains, with adjudication and reviewer agreement recorded. Use separate precision/recall/error denominators; include abstentions and failed extraction. Do not cherry-pick only successful pages.
 
-| Measure | Proposed gate for expansion | Measurement |
-| --- | --- | --- |
-| Exact-span fidelity | 100% mechanically verified stored quotes; no altered quote accepted | byte-offset equality/hash for every accepted claim; OCR provenance separately reported |
-| Compound splitting | >=95% correct on adjudicated sampled compounds | qualifiers/premises retained; report n/N and interval |
-| Relationship fidelity | >=90% correct relation and direction; zero knowingly inverted contradiction | held-out reviewed edge sample, per-relation breakdown |
-| Provenance completeness | 100% accepted versions have receipt/raw+text hashes and model/run provenance where applicable | catalog joins plus artifact checks; absent originals labeled and excluded from preservation claims |
-| Dedup and convergence | zero merges erasing source occurrence/lineage in pilot; >=95% correct sampled equivalence proposals | adversarial copied/independent-source fixtures plus adjudication |
-| Disagreement preservation | 100% labeled challenges/contradictions retained in graph/export sample | compare accepted review set to export and search |
-| Abstention | >=95% of deliberately unresolvable cases abstain; report coverage alongside precision | ambiguous/unsupported/untestable set, false certainty counted as critical error |
-| Neutral discovery | diverse venues remain eligible; report recall@20 and ranking by source category | fixed query set, no venue exclusion unless visible profile rule |
-| Recovery and isolation | all deterministic acceptance/security gates pass | plan matrix; no cross-tenant visibility or lost accepted source |
+| Measure                   | Proposed gate for expansion                                                                         | Measurement                                                                                        |
+| ------------------------- | --------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------- |
+| Exact-span fidelity       | 100% mechanically verified stored quotes; no altered quote accepted                                 | byte-offset equality/hash for every accepted claim; OCR provenance separately reported             |
+| Compound splitting        | >=95% correct on adjudicated sampled compounds                                                      | qualifiers/premises retained; report n/N and interval                                              |
+| Relationship fidelity     | >=90% correct relation and direction; zero knowingly inverted contradiction                         | held-out reviewed edge sample, per-relation breakdown                                              |
+| Provenance completeness   | 100% accepted versions have receipt/raw+text hashes and model/run provenance where applicable       | catalog joins plus artifact checks; absent originals labeled and excluded from preservation claims |
+| Dedup and convergence     | zero merges erasing source occurrence/lineage in pilot; >=95% correct sampled equivalence proposals | adversarial copied/independent-source fixtures plus adjudication                                   |
+| Disagreement preservation | 100% labeled challenges/contradictions retained in graph/export sample                              | compare accepted review set to export and search                                                   |
+| Abstention                | >=95% of deliberately unresolvable cases abstain; report coverage alongside precision               | ambiguous/unsupported/untestable set, false certainty counted as critical error                    |
+| Neutral discovery         | diverse venues remain eligible; report recall@20 and ranking by source category                     | fixed query set, no venue exclusion unless visible profile rule                                    |
+| Recovery and isolation    | all deterministic acceptance/security gates pass                                                    | plan matrix; no cross-tenant visibility or lost accepted source                                    |
 
 Thresholds are proposed engineering gates for David's review, not measured results. Small sample intervals may be wide; expansion requires visible n/N, disagreement analysis and no critical provenance/isolation failures, not only rounded averages. Pilot maps what sources claim and why. It does not prove Christianity. Publish measurements privately for review before scaling intake.
