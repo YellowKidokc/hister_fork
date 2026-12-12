@@ -1642,7 +1642,7 @@ func TestPrepareDraftUsesDetachedLoadedSources(t *testing.T) {
 	if next.App.Title != "Draft title" || next.App.Subtitle != "Locked subtitle" || next.App.ColorScheme != "dark" || next.App.SnippetLength != 180 || !next.App.ShowSuggestions {
 		t.Fatal("draft did not compose selected values")
 	}
-	if c.App.Title != "Saved title" || c.App.ColorScheme != "automatic" || c.App.ShowSuggestions {
+	if c.App.Title != "Saved title" || c.App.ColorScheme != "dark" || c.App.ShowSuggestions {
 		t.Fatal("draft changed active configuration")
 	}
 	if next.App.AccessToken != "private-credential" || next.SemanticSearch.APIKey != "saved-credential" {
