@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Component } from 'svelte';
   import { buildPreviewUrl, PreviewState } from '#lib/preview.svelte.js';
-  import { downloadMarkdown } from '#lib/markdown-export.js';
+  import { downloadMarkdown, downloadNotes } from '#lib/markdown-export.js';
   import { SvelteSet } from 'svelte/reactivity';
   import { resolve } from '$app/paths';
   import { beforeNavigate } from '$app/navigation';
@@ -881,6 +881,28 @@
   function toggleSelectAll() {
     if (allSelected) selectedUrls.clear();
     else for (const r of displayResults) selectedUrls.add(r.url);
+  }
+
+  async function downloadSelectedNotes() {
+    if (markdownRequest || selectedUrls.size === 0) return;
+    const controller = new AbortController();
+    markdownRequest = controller;
+    const chosen = displayResults
+      .filter((r) => selectedUrls.has(r.url))
+      .map((r) => ({ url: r.url, title: r.title, id: r.id }));
+    markdownStatus = 'Collecting notes…';
+    try {
+      const found = await downloadNotes(chosen, query, controller.signal);
+      if (controller.signal.aborted) return;
+      markdownStatus =
+        found === -1
+          ? 'Could not load notes. Try again.'
+          : found === 0
+            ? 'None of the selected pages have notes yet.'
+            : '';
+    } finally {
+      if (markdownRequest === controller) markdownRequest = null;
+    }
   }
 
   async function downloadSelectedMarkdown() {
@@ -2529,6 +2551,17 @@
                     >
                       <Download class="size-3" /> Download Markdown
                     </Button>
+                    {#if config.canWrite}
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        class="border-nogon-teal text-nogon-teal hover:bg-nogon-teal/10 h-7 gap-1 border-[2px] text-xs"
+                        disabled={!!markdownRequest}
+                        onclick={downloadSelectedNotes}
+                      >
+                        <Download class="size-3" /> Download notes
+                      </Button>
+                    {/if}
                     <Button
                       variant="ghost"
                       size="sm"
