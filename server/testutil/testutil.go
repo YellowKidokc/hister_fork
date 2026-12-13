@@ -16,6 +16,9 @@ func Config(t testing.TB) *config.Config {
 	t.Helper()
 	cfg := config.CreateDefaultConfig()
 	cfg.App.Directory = t.TempDir()
+	// The shipped default ignores robots.txt; tests start from the conservative
+	// setting so robots handling stays covered, and opt out explicitly.
+	cfg.Crawler.NoRobots = false
 	return cfg
 }
 
