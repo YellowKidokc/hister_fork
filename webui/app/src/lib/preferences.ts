@@ -92,7 +92,7 @@ export const preferenceFields = {
     label: 'Use semantic search',
     group: 'search',
     capability: semanticSearch,
-    defaultValue: () => false,
+    defaultValue: () => true,
     browserKey: 'hister-semantic-on',
     legacyMayBeDefault: true,
   },
