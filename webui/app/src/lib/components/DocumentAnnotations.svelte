@@ -56,6 +56,10 @@
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
+    await persist('Annotations saved.');
+  }
+
+  async function persist(done: string) {
     busy = true;
     status = '';
     try {
@@ -72,7 +76,7 @@
       }
       const annotation = await response.json();
       tags = annotation.tags.join(', ');
-      status = 'Annotations saved.';
+      status = done;
     } catch {
       status = 'Could not save annotations.';
     } finally {

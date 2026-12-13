@@ -67,11 +67,65 @@ export async function downloadMarkdown(
   if (signal?.aborted || parts.length === 0) return failed;
   const text = parts.map((p) => p.markdown).join('\n---\n\n');
   const name = parts.length === 1 ? slug(parts[0].title) : slug(query || 'results');
+  saveMarkdown(text, name);
+  return failed;
+}
+
+function saveMarkdown(text: string, name: string) {
   const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
   a.download = `${name}.md`;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-  return failed;
+}
+
+interface Annotation {
+  tags?: string[];
+  notes?: string;
+  summary?: string;
+}
+
+/**
+ * Collects the notes, tags and summary of the selected pages into one Markdown file:
+ * the passages kept while reading, without the rest of each page.
+ * Returns the number of pages that had notes, or -1 when every request failed.
+ */
+export async function downloadNotes(
+  sources: MarkdownSource[],
+  query: string,
+  signal?: AbortSignal,
+) {
+  const sections: string[] = [];
+  let failures = 0;
+  for (const source of sources) {
+    if (signal?.aborted) return 0;
+    const params = new URLSearchParams({ url: source.url });
+    if (source.id) params.set('document_id', source.id);
+    try {
+      const resp = await apiFetch(`/document/annotations?${params}`, {
+        signal,
+        redirectOnForbidden: false,
+      });
+      if (!resp.ok) throw new Error();
+      const a = (await resp.json()) as Annotation;
+      const notes = a.notes?.trim() ?? '';
+      const summary = a.summary?.trim() ?? '';
+      const tags = (a.tags ?? []).filter(Boolean);
+      if (!notes && !summary && tags.length === 0) continue;
+      const lines = [`## ${source.title || source.url}`, '', `Source: <${source.url}>`];
+      if (tags.length)
+        lines.push('', `Tags: ${tags.map((t) => `#${t.replace(/\s+/g, '-')}`).join(' ')}`);
+      if (summary) lines.push('', `**Summary:** ${summary}`);
+      if (notes) lines.push('', notes);
+      sections.push(lines.join('\n'));
+    } catch {
+      if (signal?.aborted) return 0;
+      failures++;
+    }
+  }
+  if (sections.length === 0) return failures === sources.length ? -1 : 0;
+  const title = query.trim() || 'Research notes';
+  saveMarkdown(`# ${title}\n\n${sections.join('\n\n---\n\n')}\n`, `${slug(title)}-notes`);
+  return sections.length;
 }
