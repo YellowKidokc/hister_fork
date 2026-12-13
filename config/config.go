@@ -540,6 +540,8 @@ type Hotkeys struct {
 }
 
 type Rules struct {
+	// BlockAdult skips well-known adult sites. Nil (unset) means on.
+	BlockAdult *bool   `json:"block_adult,omitempty"`
 	Allow      *Rule   `json:"allow"`
 	Skip       *Rule   `json:"skip"`
 	Priority   *Rule   `json:"priority"`
@@ -1001,7 +1003,7 @@ func CreateDefaultConfig() *Config {
 			Directory:              getDefaultDataDir(),
 			Title:                  "Nogon",
 			Subtitle:               "Your own search engine",
-			ColorScheme:            "automatic",
+			ColorScheme:            "dark",
 			SnippetLength:          300,
 			LogLevel:               "info",
 			LogFormat:              "text",
@@ -1027,8 +1029,9 @@ func CreateDefaultConfig() *Config {
 			PDFParser:                 PDFParser{Timeout: 30},
 		},
 		Crawler: CrawlerConfig{
-			Backend: "http",
-			Timeout: 5,
+			Backend:  "http",
+			Timeout:  5,
+			NoRobots: true,
 		},
 		Hotkeys: Hotkeys{
 			Web: map[string]string{
@@ -1689,7 +1692,22 @@ func (r *Rules) IsVersioning(s string) bool {
 
 // IsSkip reports whether a URL is excluded by the allow or skip rules.
 // A nonempty allow list requires at least one match; skip always takes precedence.
+// adultHost matches hosts of well-known adult sites; it is checked against the host only.
+var adultHost = regexp.MustCompile(`(?i)(^|[.-])(porn\w*|xxx|xvideos|xnxx|xhamster|redtube|youporn|onlyfans|chaturbate|brazzers|hentai\w*|nsfw|livejasmin|stripchat|bongacams|spankbang|fansly|rule34)([.-]|$)|(^|\.)sex\.com$`)
+
+// BlocksAdult reports whether adult sites are skipped.
+func (r *Rules) BlocksAdult() bool { return r == nil || r.BlockAdult == nil || *r.BlockAdult }
+
+// IsAdult reports whether the URL's host belongs to a well-known adult site.
+func IsAdult(s string) bool {
+	u, err := url.Parse(s)
+	return err == nil && u.Hostname() != "" && adultHost.MatchString(u.Hostname())
+}
+
 func (r *Rules) IsSkip(s string) bool {
+	if r.BlocksAdult() && IsAdult(s) {
+		return true
+	}
 	if r == nil {
 		return false
 	}

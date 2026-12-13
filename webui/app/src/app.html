@@ -36,9 +36,11 @@
       const mode =
         localStorage.getItem('hister-theme-preference') ??
         localStorage.getItem('mode-watcher-mode');
+      // Dark unless the person explicitly chose light (or chose to follow a light device).
       const dark =
         mode === 'dark' ||
-        (mode !== 'light' && window.matchMedia('(prefers-color-scheme: dark)').matches);
+        (mode !== 'light' &&
+          (mode !== 'system' || window.matchMedia('(prefers-color-scheme: dark)').matches));
       document.documentElement.classList.toggle('dark', dark);
       document.documentElement.style.colorScheme = dark ? 'dark' : 'light';
     </script>

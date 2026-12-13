@@ -1,6 +1,8 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 <script lang="ts">
   import DocumentAnnotations from './DocumentAnnotations.svelte';
+  import { appendQuoteToNotes } from '#lib/notes.js';
+  import Highlighter from '@lucide/svelte/icons/highlighter';
   import { publicConfig } from '#lib/stores.js';
   import VisualArchive from './VisualArchive.svelte';
   import VideoPreview from './VideoPreview.svelte';
@@ -190,6 +192,28 @@
     const params = new URLSearchParams({ url: u, ...extra });
     if (selectedDocumentId) params.set('document_id', selectedDocumentId);
     return `${path}?${params.toString()}`;
+  }
+
+  // Bumped after a passage is saved so an open notes form reloads instead of overwriting it.
+  let notesVersion = $state(0);
+  let noteStatus = $state('');
+
+  async function addSelectionToNotes() {
+    const text = window.getSelection()?.toString().trim() ?? '';
+    if (!text) {
+      noteStatus = 'Select a passage first.';
+      return;
+    }
+    noteStatus = 'Saving…';
+    try {
+      await appendQuoteToNotes(documentRequestUrl('/document/annotations', url, documentId), text);
+      window.getSelection()?.removeAllRanges();
+      notesVersion++;
+      noteStatus = 'Added to notes.';
+    } catch {
+      noteStatus = 'Could not save the passage.';
+    }
+    setTimeout(() => (noteStatus = ''), 2500);
   }
 
   // Reset all state when the document URL changes, then load with no explicit extractor.
@@ -538,6 +562,22 @@
                 </Tooltip.Content>
               </Tooltip.Root>
             {/if}
+            {#if $publicConfig?.canWrite && !viewingVersion}
+              <Button
+                variant="ghost"
+                size="icon"
+                class="text-text-brand-muted hover:text-nogon-teal size-8"
+                aria-label="Add selection to notes"
+                title={noteStatus || 'Add selection to notes'}
+                onmousedown={(event) => event.preventDefault()}
+                onclick={addSelectionToNotes}
+              >
+                <Highlighter class="size-4" />
+              </Button>
+              {#if noteStatus}<span role="status" class="text-text-brand-muted text-xs">
+                  {noteStatus}
+                </span>{/if}
+            {/if}
             {#if onfullscreentoggle}
               <Tooltip.Root>
                 <Tooltip.Trigger onclick={onfullscreentoggle}>
@@ -608,7 +648,7 @@
             </a>
           {/if}
           {#if $publicConfig?.canWrite && !viewingVersion}
-            {#key documentId || url}
+            {#key `${documentId || url}:${notesVersion}`}
               <DocumentAnnotations
                 endpoint={documentRequestUrl('/document/annotations', url, documentId)}
                 summaryEndpoint={$publicConfig.aiSummaryEnabled

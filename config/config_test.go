@@ -1967,8 +1967,8 @@ func TestAppTitleDefaultsAndOverrides(t *testing.T) {
 }
 
 func TestAppColorScheme(t *testing.T) {
-	if got := CreateDefaultConfig().App.ColorScheme; got != "automatic" {
-		t.Fatalf("default app color_scheme=%q, want %q", got, "automatic")
+	if got := CreateDefaultConfig().App.ColorScheme; got != "dark" {
+		t.Fatalf("default app color_scheme=%q, want %q", got, "dark")
 	}
 
 	for _, scheme := range []string{"automatic", "dark", "light"} {

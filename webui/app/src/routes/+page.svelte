@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onMount, tick, untrack, type Component } from 'svelte';
   import { buildPreviewUrl, PreviewState } from '#lib/preview.svelte.js';
+  import { downloadMarkdown, downloadNotes } from '#lib/markdown-export.js';
+  import { SvelteSet } from 'svelte/reactivity';
   import { resolve } from '$app/paths';
   import { beforeNavigate } from '$app/navigation';
   import {
@@ -203,6 +205,10 @@
   let exportScope = $state<'loaded' | 'all'>('loaded');
   let exportRequest = $state<AbortController | null>(null);
   let exportError = $state('');
+  // Results ticked for Markdown download, keyed by URL so they survive re-rendering.
+  const selectedUrls = new SvelteSet<string>();
+  let markdownRequest = $state<AbortController | null>(null);
+  let markdownStatus = $state('');
   let sentinelEl = $state<HTMLElement | undefined>();
   let highlightIdx = $state(0);
   const currentSort = $derived(sortValueFromQuery(query, config.search));
@@ -860,8 +866,63 @@
     currentSearchMessage;
     exportScope = 'loaded';
     exportError = '';
-    return () => exportRequest?.abort();
+    selectedUrls.clear();
+    markdownStatus = '';
+    return () => {
+      exportRequest?.abort();
+      markdownRequest?.abort();
+    };
   });
+
+  const allSelected = $derived(
+    displayResults.length > 0 && displayResults.every((r) => selectedUrls.has(r.url)),
+  );
+
+  function toggleSelectAll() {
+    if (allSelected) selectedUrls.clear();
+    else for (const r of displayResults) selectedUrls.add(r.url);
+  }
+
+  async function downloadSelectedNotes() {
+    if (markdownRequest || selectedUrls.size === 0) return;
+    const controller = new AbortController();
+    markdownRequest = controller;
+    const chosen = displayResults
+      .filter((r) => selectedUrls.has(r.url))
+      .map((r) => ({ url: r.url, title: r.title, id: r.id }));
+    markdownStatus = 'Collecting notes…';
+    try {
+      const found = await downloadNotes(chosen, query, controller.signal);
+      if (controller.signal.aborted) return;
+      markdownStatus =
+        found === -1
+          ? 'Could not load notes. Try again.'
+          : found === 0
+            ? 'None of the selected pages have notes yet.'
+            : '';
+    } finally {
+      if (markdownRequest === controller) markdownRequest = null;
+    }
+  }
+
+  async function downloadSelectedMarkdown() {
+    if (markdownRequest || selectedUrls.size === 0) return;
+    const controller = new AbortController();
+    markdownRequest = controller;
+    const chosen = displayResults
+      .filter((r) => selectedUrls.has(r.url))
+      .map((r) => ({ url: r.url, title: r.title, id: r.id }));
+    markdownStatus = `Preparing ${chosen.length} ${chosen.length === 1 ? 'page' : 'pages'}…`;
+    try {
+      const failed = await downloadMarkdown(chosen, query, controller.signal);
+      if (controller.signal.aborted) return;
+      markdownStatus = failed.length
+        ? `Downloaded ${chosen.length - failed.length}; ${failed.length} could not be loaded.`
+        : '';
+    } finally {
+      if (markdownRequest === controller) markdownRequest = null;
+    }
+  }
 
   let lastPushedEmpty = true;
   const debouncedURLUpdate = createDebouncer(updateURL, 1000);
@@ -2467,6 +2528,55 @@
                 </div>
               {/if}
               {#if displayResults.length > 0}
+                <div
+                  class="result-select-bar font-inter flex flex-wrap items-center gap-3 px-1 py-1 text-sm"
+                >
+                  <label class="flex cursor-pointer items-center gap-2">
+                    <input
+                      type="checkbox"
+                      class="accent-nogon-indigo size-4 cursor-pointer"
+                      checked={allSelected}
+                      indeterminate={selectedUrls.size > 0 && !allSelected}
+                      onchange={toggleSelectAll}
+                    />
+                    {selectedUrls.size > 0 ? `${selectedUrls.size} selected` : 'Select all'}
+                  </label>
+                  {#if selectedUrls.size > 0}
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      class="border-nogon-indigo text-nogon-indigo hover:bg-nogon-indigo/10 h-7 gap-1 border-[2px] text-xs"
+                      disabled={!!markdownRequest}
+                      onclick={downloadSelectedMarkdown}
+                    >
+                      <Download class="size-3" /> Download Markdown
+                    </Button>
+                    {#if config.canWrite}
+                      <Button
+                        variant="outline"
+                        size="sm"
+                        class="border-nogon-teal text-nogon-teal hover:bg-nogon-teal/10 h-7 gap-1 border-[2px] text-xs"
+                        disabled={!!markdownRequest}
+                        onclick={downloadSelectedNotes}
+                      >
+                        <Download class="size-3" /> Download notes
+                      </Button>
+                    {/if}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      class="text-text-brand-muted h-7 text-xs"
+                      onclick={() => selectedUrls.clear()}
+                    >
+                      Clear
+                    </Button>
+                  {/if}
+                  {#if markdownStatus}
+                    <span role="status" class="text-text-brand-muted text-xs">
+                      {markdownStatus}
+                    </span>
+                  {/if}
+                </div>
                 {#each displayResults as r, i}
                   {@const state = getResultState(r)}
                   {@const snippetExpanded = state.snippetExpanded ?? appliedSnippetDefault}
@@ -2476,6 +2586,16 @@
                     class="result-card flex w-full scroll-my-[6em] gap-3 transition-colors duration-150"
                     class:result-card-active={i === highlightIdx}
                   >
+                    <input
+                      type="checkbox"
+                      class="accent-nogon-indigo mt-2 size-4 shrink-0 cursor-pointer"
+                      aria-label={`Select ${r.title || r.url}`}
+                      checked={selectedUrls.has(r.url)}
+                      onchange={(e) =>
+                        e.currentTarget.checked
+                          ? selectedUrls.add(r.url)
+                          : selectedUrls.delete(r.url)}
+                    />
                     <div class="w-0 min-w-0 flex-1 space-y-0.5">
                       <div class="flex min-w-0 items-start gap-1.5">
                         <a
@@ -2487,10 +2607,21 @@
                           class:cursor-progress={!resultLinks.target}
                           target={resultLinks.target}
                           rel="noopener"
-                          onclick={(e) =>
+                          onclick={(e) => {
+                            // A plain click opens the indexed copy; modifier clicks reach the live page.
+                            if (
+                              previewState.available &&
+                              !(e.ctrlKey || e.metaKey || e.shiftKey || e.altKey)
+                            ) {
+                              highlightIdx = i;
+                              recordResultOpen(r.url, r.title || '*title*');
+                              openReadable(e, r.url, r.title || '*title*', r.id || '');
+                              return;
+                            }
                             resultLinks.follow(e, () =>
                               recordResultOpen(r.url, r.title || '*title*'),
-                            )}
+                            );
+                          }}
                           onauxclick={(e) => {
                             if (e.button === 1) recordResultOpen(r.url, r.title || '*title*');
                           }}

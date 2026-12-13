@@ -56,6 +56,10 @@
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
+    await persist('Annotations saved.');
+  }
+
+  async function persist(done: string) {
     busy = true;
     status = '';
     try {
@@ -72,7 +76,7 @@
       }
       const annotation = await response.json();
       tags = annotation.tags.join(', ');
-      status = 'Annotations saved.';
+      status = done;
     } catch {
       status = 'Could not save annotations.';
     } finally {
@@ -126,9 +130,9 @@
           Generate summary with AI
         </Button>
       {/if}
-      <Button type="submit" size="sm" class="justify-self-start" disabled={busy}
-        >Save annotations</Button
-      >
+      <Button type="submit" size="sm" class="justify-self-start" disabled={busy}>
+        Save annotations
+      </Button>
     </form>
   {:else if busy}
     <p class="text-sm">Loading annotations…</p>
