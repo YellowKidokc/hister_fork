@@ -156,9 +156,22 @@ way. Hold the tension.
 ## 5. Suffering and the cross
 
 Direction of the answer to the six-year-old: God did not stay outside suffering. He
-entered it, deliberately, in the most shameful form available. See the session answer on
-why crucifixion specifically, and the caution against claiming Jesus suffered the most
-_physical_ pain of anyone.
+entered it, deliberately, in the most shameful form available.
+
+Why crucifixion, not another death:
+
+1. **The curse:** "Cursed is everyone who hangs on a tree" (Deut 21:23; Gal 3:13).
+2. **Prophecy:** Psalm 22 and Isaiah 53, written centuries before Rome used the method.
+3. **Shame:** public, naked, reserved for slaves and rebels; the lowest place in society.
+4. **Time:** slow enough for the seven sayings ("Father, forgive them"; "It is finished").
+5. **Sacrifice:** the Passover Lamb, killed at Passover, no bone broken (John 19:36).
+
+**Caution:** do not claim Jesus suffered the most _physical_ pain of anyone; others were
+crucified for days. Claim instead what no one else could bear: carrying sin itself (2 Cor
+5:21) and separation from the Father ("My God, my God, why have you forsaken me?").
+
+This does not explain the child's suffering. It shows God did not charge a price He refused
+to pay Himself: Law 5, α = 0 with judge = payer, justice and mercy both maximal.
 
 ---
 
