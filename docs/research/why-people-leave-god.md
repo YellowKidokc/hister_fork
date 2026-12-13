@@ -70,6 +70,39 @@ cross, God entering suffering), not dismissed.
 - **Skeptic's comeback:** "That's squeamishness, not belief." Reply: squeamishness about
   _what_, if it is nothing?
 
+### Round 5 — Pressing "save the child" to its end (reductio)
+
+Skeptic: "A good God would just heal her." Make them design the alternative.
+
+- **Just her, or every child?** Only her: arbitrary, which is objection #2 again. Every
+  child: then every adult, every accident, every bullet. No line can be drawn that does not
+  produce the same complaint one step past it (the line-drawing problem).
+- **Children who cannot be harmed** (thrown off a cliff they bounce back; a .50-caliber round
+  at six feet bounces off):
+  - Cruelty loses its brakes; children become objects.
+  - Parents stop protecting; that form of love disappears.
+  - Push the line to everyone and you have the pod again: nothing anyone does matters.
+- **Belief:** first answer given was "that world would make people believe more." **That was
+  wrong.** A miracle that happens every time stops being a miracle and becomes physics.
+  - Evidence: the rainbow was given as a sign (Gen 9:13); now everyone sees refraction and
+    nobody thinks of God.
+  - Bulletproof children would become "the child-protection effect" within a generation:
+    papers on the mechanism, no worship.
+- **Medicine:** childhood acute lymphoblastic leukemia went from ~10% survival (1960s) to
+  ~90% today. God's ordinary healing works through people and through the order of the
+  world, the same order that lets cancer happen. Miracles are signs, not the system.
+- **The line for the record:** "You're not asking for God to show up. You're asking for
+  different physics. And you'd stop seeing God in those physics within a generation, the
+  same way you stopped seeing Him in the rainbow."
+- **Consequence:** the skeptic is already living in the evidence. Stable, intelligible laws
+  are what constant divine action looks like once people are used to it (A3.1, order
+  requirement).
+- **Strongest comeback (/EAST):** "Then do _irregular_ miracles, rare enough to stand out."
+  That is the world Scripture describes: signs, not systems. Israel saw the Red Sea and
+  still built the golden calf. Experience does not guarantee belief (section 4).
+- **Naming:** not strictly a category error. The skeptic wants a local fix ("save her")
+  without accepting the global rule it implies.
+
 ### The unanswered one — the six-year-old
 
 "What did her suffering buy, and who agreed to the price?" — **No answer here on earth.**
