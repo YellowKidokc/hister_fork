@@ -10,11 +10,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/PuerkitoBio/goquery"
-	"github.com/asciimoo/nogon/config"
-	"github.com/asciimoo/nogon/files/extract"
 	"golang.org/x/net/html/charset"
 	"golang.org/x/text/encoding/charmap"
 	"golang.org/x/text/encoding/unicode"
+
+	"github.com/asciimoo/nogon/config"
+	"github.com/asciimoo/nogon/files/extract"
 )
 
 // cleanText makes a string storable in PostgreSQL text and JSON columns, which
