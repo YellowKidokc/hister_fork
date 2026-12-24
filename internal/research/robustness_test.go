@@ -128,10 +128,10 @@ func TestImportURLUsesContentTypeAndIgnoresFragment(t *testing.T) {
 		switch r.URL.Path {
 		case "/pdf/2401.12345":
 			w.Header().Set("Content-Type", "application/pdf")
-			fmt.Fprint(w, "%PDF-1.4 broken")
+			_, _ = fmt.Fprint(w, "%PDF-1.4 broken")
 		default:
 			w.Header().Set("Content-Type", "Text/HTML; charset=utf-8")
-			fmt.Fprint(w, "<html><body><p>Section</p></body></html>")
+			_, _ = fmt.Fprint(w, "<html><body><p>Section</p></body></html>")
 		}
 	}))
 	defer source.Close()
@@ -148,7 +148,7 @@ func TestImportURLUsesContentTypeAndIgnoresFragment(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer resp.Body.Close()
+		defer func() { _ = resp.Body.Close() }()
 		body, _ := io.ReadAll(resp.Body)
 		if resp.StatusCode != 201 {
 			t.Fatalf("%s: %d %s", raw, resp.StatusCode, body)
@@ -180,7 +180,7 @@ func TestClassifierIsOnlyOfferedCategoriesItMayPropose(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		system = body.Messages[0].Content
-		fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"proposals\":[]}"}}]}`)
+		_, _ = fmt.Fprint(w, `{"choices":[{"message":{"content":"{\"proposals\":[]}"}}]}`)
 	}))
 	defer model.Close()
 	if err := s.Classify(context.Background(), j.ID, r.DocumentID, &Classifier{BaseURL: model.URL, Model: "m", HTTP: model.Client()}); err != nil {
@@ -235,7 +235,7 @@ func TestSearchOnlyAsksForResearchDocuments(t *testing.T) {
 	nogon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		query = r.URL.RawQuery
 		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprint(w, `{"documents":[]}`)
+		_, _ = fmt.Fprint(w, `{"documents":[]}`)
 	}))
 	defer nogon.Close()
 	api := &API{Store: s, Token: strings.Repeat("s", 32), Hister: client.New(nogon.URL)}
