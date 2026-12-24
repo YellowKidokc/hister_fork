@@ -62,14 +62,8 @@ func (s *Store) Commit(ctx context.Context, jobID string, decisions []Decision) 
 			if err = tx.Model(&Proposal{}).Where("job_id = ? AND document_id = ? AND status = ?", jobID, doc.ID, "suggested").Update("status", "reviewed").Error; err != nil {
 				return err
 			}
-			if doc.Status != "indexed" {
-				task := Task{DocumentID: doc.ID, Status: "pending", NextAttempt: time.Now()}
-				if err = tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "document_id"}}, DoUpdates: clause.AssignmentColumns([]string{"status", "next_attempt"})}).Create(&task).Error; err != nil {
-					return err
-				}
-				if err = tx.Model(&doc).Update("status", "queued").Error; err != nil {
-					return err
-				}
+			if err = queueIndex(tx, &doc); err != nil {
+				return err
 			}
 			if err = audit(tx, "classification.committed", jobID, doc.ID, map[string]any{"categories": cats, "source": "user"}); err != nil {
 				return err
@@ -81,6 +75,20 @@ func (s *Store) Commit(ctx context.Context, jobID string, decisions []Decision) 
 		}
 		return audit(tx, "job.committed", jobID, "", map[string]any{"selected": len(decisions)})
 	})
+}
+
+// queueIndex schedules an index write. Documents that were indexed before are
+// written again, because they may since have been deleted from the text index;
+// they stay searchable meanwhile, and the write is idempotent.
+func queueIndex(tx *gorm.DB, doc *Document) error {
+	task := Task{DocumentID: doc.ID, Status: "pending", NextAttempt: time.Now()}
+	if err := tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "document_id"}}, DoUpdates: clause.AssignmentColumns([]string{"status", "next_attempt"})}).Create(&task).Error; err != nil {
+		return err
+	}
+	if doc.Status == "indexed" {
+		return nil
+	}
+	return tx.Model(doc).Update("status", "queued").Error
 }
 
 // Confidence policy is explicit and never grants authority over canon, series,
@@ -169,14 +177,8 @@ func (s *Store) ApplyProposals(ctx context.Context, jobID string, ids []string) 
 					}
 				}
 			}
-			if doc.Status != "indexed" {
-				task := Task{DocumentID: docID, Status: "pending", NextAttempt: time.Now()}
-				if err = tx.Clauses(clause.OnConflict{Columns: []clause.Column{{Name: "document_id"}}, DoUpdates: clause.AssignmentColumns([]string{"status", "next_attempt"})}).Create(&task).Error; err != nil {
-					return err
-				}
-				if err = tx.Model(&doc).Update("status", "queued").Error; err != nil {
-					return err
-				}
+			if err = queueIndex(tx, &doc); err != nil {
+				return err
 			}
 		}
 		job.Status = "committed"

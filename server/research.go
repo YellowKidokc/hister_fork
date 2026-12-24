@@ -19,7 +19,7 @@ import (
 	"strings"
 
 	"github.com/asciimoo/nogon/config"
-	"github.com/asciimoo/nogon/files/extract"
+	"github.com/asciimoo/nogon/internal/research"
 	"github.com/asciimoo/nogon/server/document"
 	"github.com/asciimoo/nogon/server/indexer"
 	"github.com/asciimoo/nogon/server/model"
@@ -238,7 +238,7 @@ func cleanRelativePath(p string) string {
 		return ""
 	}
 	if len(p) > 2000 {
-		p = p[:2000]
+		p = truncate(p, 2000)
 	}
 	return p
 }
@@ -373,7 +373,8 @@ func acceptResearchFile(c *webContext, job *model.ResearchJob, uid uint, part *m
 	if tooLarge {
 		return src, nil
 	}
-	if src.DuplicateKind != "" && model.ArtifactIndexed(artifact.ID) {
+	if src.DuplicateKind != "" && model.ArtifactIndexed(artifact.ID) &&
+		c.Indexer.GetByURLAndUser(artifact.IndexURL, uid) != nil {
 		// Same bytes already searchable; nothing new to index.
 		if err := model.MarkResearchSource(src.ID, model.ResearchSourceIndexed, ""); err != nil {
 			return nil, err
@@ -394,14 +395,11 @@ func acceptResearchFile(c *webContext, job *model.ResearchJob, uid uint, part *m
 }
 
 func indexResearchArtifact(c *webContext, artifact *model.ResearchArtifact, name string, data []byte) error {
-	res, err := extract.New(c.Config.Indexer.PDFParser).Extract(c.Request.Context(), name, data)
+	res, err := research.ExtractText(c.Request.Context(), c.Config.Indexer.PDFParser, name, data)
 	if err != nil {
 		return fmt.Errorf("text extraction failed: %w", err)
 	}
-	if strings.TrimSpace(res.Text) == "" {
-		return errors.New("no text could be extracted")
-	}
-	title := strings.TrimSpace(res.Title)
+	title := res.Title
 	if title == "" {
 		title = name
 	}
@@ -476,5 +474,6 @@ func truncate(s string, n int) string {
 	if len(s) <= n {
 		return s
 	}
-	return s[:n]
+	// Cutting inside a character would leave invalid UTF-8.
+	return strings.ToValidUTF8(s[:n], "")
 }

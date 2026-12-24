@@ -12,11 +12,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/asciimoo/nogon/internal/research"
 	"github.com/asciimoo/nogon/server/testutil"
 )
 
 func TestParseLinkText(t *testing.T) {
-	got := parseLinkText("https://a.example/x\n  http://b.example/y, ftp://no.example\nnot a link <https://c.example/z>")
+	got := research.LinksInText("https://a.example/x\n  http://b.example/y, ftp://no.example\nnot a link <https://c.example/z>")
 	want := []string{"https://a.example/x", "http://b.example/y", "https://c.example/z"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("got %v, want %v", got, want)

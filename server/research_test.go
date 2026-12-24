@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/asciimoo/nogon/server/indexer"
 	"github.com/asciimoo/nogon/server/model"
 	"github.com/asciimoo/nogon/server/testutil"
 )
@@ -22,11 +23,17 @@ type researchFixture struct {
 
 func newResearchFixture(t *testing.T) *researchFixture {
 	t.Helper()
+	_, f := newResearchFixtureWithIndex(t)
+	return f
+}
+
+func newResearchFixtureWithIndex(t *testing.T) (*indexer.Indexer, *researchFixture) {
+	t.Helper()
 	cfg := testutil.InitModel(t)
 	cfg.App.AccessToken = "secret"
 	sessionStore = newSessionStore([]byte(strings.Repeat("x", 32)), cfg.BaseURL(""), sessionMaxAge)
 	idx := newServerTestIndexer(t, cfg)
-	return &researchFixture{t: t, handler: registerEndpoints(cfg, idx)}
+	return idx, &researchFixture{t: t, handler: registerEndpoints(cfg, idx)}
 }
 
 func (f *researchFixture) headers(extra map[string]string) map[string]string {

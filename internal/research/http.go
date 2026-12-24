@@ -176,7 +176,7 @@ func (a *API) createJob(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
-	body.Name = strings.TrimSpace(body.Name)
+	body.Name = strings.TrimSpace(cleanText(body.Name))
 	if body.Name == "" || len(body.Name) > 200 {
 		fail(w, errors.New("job name must contain 1–200 bytes"))
 		return
@@ -305,10 +305,16 @@ func (a *API) importURL(w http.ResponseWriter, r *http.Request) {
 					if name == "." || name == "/" || name == "" {
 						name = "page"
 					}
-					if strings.Contains(resp.Header.Get("Content-Type"), "text/html") {
+					mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+					switch mediaType {
+					case "text/html", "application/xhtml+xml":
 						name += ".html"
+					case "application/pdf":
+						if !strings.EqualFold(path.Ext(name), ".pdf") {
+							name += ".pdf"
+						}
 					}
-					receipt, err = a.Store.Ingest(r.Context(), jobID, name, u.String(), "url", resp.Body)
+					receipt, err = a.Store.Ingest(r.Context(), jobID, name, strings.TrimSpace(body.URL), "url", resp.Body)
 				}
 			}
 		}
@@ -320,11 +326,11 @@ func (a *API) importURL(w http.ResponseWriter, r *http.Request) {
 			if _, e := lockJob(tx, jobID); e != nil {
 				return e
 			}
-			rec := Receipt{ID: id(), JobID: jobID, Kind: "url", Source: body.URL, Error: err.Error()}
+			rec := Receipt{ID: id(), JobID: jobID, Kind: "url", Source: cleanText(body.URL), Error: cleanText(err.Error())}
 			if e := tx.Create(&rec).Error; e != nil {
 				return e
 			}
-			return audit(tx, "source.failed", jobID, "", map[string]any{"receipt_id": rec.ID, "source": body.URL, "error": err.Error()})
+			return audit(tx, "source.failed", jobID, "", map[string]any{"receipt_id": rec.ID, "source": rec.Source, "error": err.Error()})
 		})
 		if recordErr != nil {
 			fail(w, recordErr)
@@ -442,7 +448,9 @@ func (a *API) search(w http.ResponseWriter, r *http.Request) {
 	upstreamTotal := uint64(0)
 	var order []string
 	if text := strings.TrimSpace(q.Get("q")); text != "" {
-		result, err := a.Hister.Search(&client.SearchQuery{Text: text, Limit: 100, PageKey: q.Get("page_key")})
+		// Without the domain filter, ordinary web pages fill the result pages and
+		// hide research documents.
+		result, err := a.Hister.Search(&client.SearchQuery{Text: "(" + text + ") domain:theophysics", Limit: 100, PageKey: q.Get("page_key")})
 		if err != nil {
 			jsonResponse(w, 502, map[string]string{"error": "Hister search is unavailable."})
 			return

@@ -107,7 +107,7 @@ func CreateResearchJob(userID uint, name, description string) (*ResearchJob, err
 	}
 	description = strings.TrimSpace(description)
 	if len(description) > 2000 {
-		description = description[:2000]
+		description = strings.ToValidUTF8(description[:2000], "")
 	}
 	job := &ResearchJob{UserID: userID, Name: name, Description: description, Status: ResearchJobOpen}
 	if err := DB.Create(job).Error; err != nil {
@@ -182,7 +182,7 @@ func FindOrCreateResearchArtifact(a *ResearchArtifact) (artifact *ResearchArtifa
 // UpdateResearchArtifactMetadata stores extraction results on an artifact.
 func UpdateResearchArtifactMetadata(id uint, format, title string) error {
 	if len(title) > 1000 {
-		title = title[:1000]
+		title = strings.ToValidUTF8(title[:1000], "")
 	}
 	return DB.Model(&ResearchArtifact{}).Where("id = ?", id).Updates(map[string]any{"format": format, "title": title}).Error
 }
@@ -213,7 +213,7 @@ func CreateResearchSource(s *ResearchSource) error {
 // MarkResearchSource records the processing outcome of a receipt.
 func MarkResearchSource(id uint, status, errMsg string) error {
 	if len(errMsg) > 2000 {
-		errMsg = errMsg[:2000]
+		errMsg = strings.ToValidUTF8(errMsg[:2000], "")
 	}
 	updates := map[string]any{"status": status, "error": errMsg}
 	if status == ResearchSourceIndexed {

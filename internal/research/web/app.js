@@ -84,7 +84,7 @@ function badge(text, kind = '') {
 }
 function chips(ids) {
   const box = el('div', undefined, 'chips');
-  ids.forEach((id) => box.append(el('span', categoryName(id), 'chip')));
+  (ids || []).forEach((id) => box.append(el('span', categoryName(id), 'chip')));
   return box;
 }
 function categoryPicker(container, current, onChange, disabled = false) {

@@ -99,6 +99,9 @@ func lockJob(tx *gorm.DB, jobID string) (Job, error) {
 	return j, err
 }
 func (s *Store) CreateJob(ctx context.Context, name string, categories []string) (Job, error) {
+	if categories == nil {
+		categories = []string{} // JSON clients expect a list, not null.
+	}
 	j := Job{ID: id(), Name: name, Status: "review", Categories: categories}
 	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := validateCategories(tx, categories); err != nil {
@@ -168,9 +171,18 @@ func (s *Store) View(ctx context.Context, jobID string) (JobView, error) {
 
 // IndexOne holds a row lock while indexing. A crash rolls back the task; retries
 // use a stable remote-file URL, so a partial cross-service write is idempotent.
+//
+// The transaction outlives an index deadline: otherwise a document that always
+// times out could never record its failure and would stay first in the queue.
 func (s *Store) IndexOne(ctx context.Context, index func(context.Context, Document, string) error) (bool, error) {
 	worked := false
-	err := s.DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+	dbCtx := context.WithoutCancel(ctx)
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		dbCtx, cancel = context.WithDeadline(dbCtx, deadline.Add(30*time.Second))
+		defer cancel()
+	}
+	err := s.DB.WithContext(dbCtx).Transaction(func(tx *gorm.DB) error {
 		var task Task
 		err := tx.Clauses(clause.Locking{Strength: "UPDATE", Options: "SKIP LOCKED"}).Where("status IN ? AND next_attempt <= ?", []string{"pending", "retry"}, time.Now()).Order("next_attempt").First(&task).Error
 		if errors.Is(err, gorm.ErrRecordNotFound) {
@@ -188,9 +200,12 @@ func (s *Store) IndexOne(ctx context.Context, index func(context.Context, Docume
 		if readErr == nil {
 			readErr = index(ctx, doc, string(content))
 		}
+		if readErr != nil && errors.Is(ctx.Err(), context.Canceled) {
+			return readErr // Shutting down; leave the task as it was.
+		}
 		task.Attempts++
 		if readErr != nil {
-			task.Error = readErr.Error()
+			task.Error = cleanText(readErr.Error())
 			task.Status = "retry"
 			task.NextAttempt = time.Now().Add(time.Duration(min(task.Attempts*5, 300)) * time.Second)
 			doc.Status = "index_failed"

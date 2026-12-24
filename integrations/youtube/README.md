@@ -16,7 +16,7 @@ The original Windows virtual environment is deliberately excluded.
 Optional `punctuators` enables the existing punctuation model; conversion works without it.
 
 ```powershell
-$env:HISTER_URL = 'http://localhost:8080' # replace with your actual server URL
+$env:HISTER_URL = 'http://localhost:4433' # replace with your actual server URL
 $env:HISTER_TOKEN = '<your API token>' # only if authentication is enabled
 .\venv\Scripts\python.exe ytgrab.py https://www.youtube.com/@CHANNEL --sync-hister
 ```
