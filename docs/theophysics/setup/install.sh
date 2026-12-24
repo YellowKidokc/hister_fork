@@ -16,7 +16,7 @@ export GOPROXY=direct
  npm ci --cache /workspace/.cache/npm
  go mod download
  go mod verify
- npm run build -w @hister/app
+ npm run build -w @nogon/app
  mkdir -p server/static/app
  cp -a webui/app/build/. server/static/app/
  go build -p 4 -o hister .

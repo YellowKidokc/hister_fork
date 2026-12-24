@@ -9,10 +9,10 @@ COPY webui/components/package.json webui/components/
 RUN --mount=type=secret,id=proxy_ca \
     --mount=type=cache,id=tp-npm,target=/root/.npm \
     if [ -s /run/secrets/proxy_ca ]; then export NODE_EXTRA_CA_CERTS=/run/secrets/proxy_ca; fi; \
-    npm ci --workspace=@hister/app --workspace=@hister/components
+    npm ci --workspace=@nogon/app --workspace=@nogon/components
 COPY webui/app/ webui/app/
 COPY webui/components/ webui/components/
-RUN npm run build --workspace=@hister/app
+RUN npm run build --workspace=@nogon/app
 
 FROM golang:1.26.11-bookworm AS build
 WORKDIR /src

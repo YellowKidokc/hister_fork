@@ -45,13 +45,14 @@ class IntegrationTests(unittest.TestCase):
             (derived / 'derived.md').write_text(path.read_text(encoding='utf-8'), encoding='utf-8')
             self.assertEqual(len(sync_hister.collect(root)), 1)
             with patch('sync_hister.requests.post') as post:
-                post.return_value = Mock(status_code=500)
+                post.return_value = Mock(status_code=500, text='error')
                 self.assertEqual(sync_hister.sync(root, 'http://localhost:8080'), 1)
                 post.return_value = Mock(status_code=201)
                 self.assertEqual(sync_hister.sync(root, 'http://localhost:8080'), 0)
                 self.assertEqual(sync_hister.sync(root, 'http://localhost:8080'), 0)
                 self.assertEqual(post.call_count, 2)
                 self.assertEqual(post.call_args.kwargs['json']['url'], 'https://www.youtube.com/watch?v=aaaaaaaaaaa')
+                self.assertEqual(post.call_args.kwargs['headers'], {'Origin': 'hister://'})
                 self.assertIn('[00:00]', post.call_args.kwargs['json']['text'])
             self.assertEqual(sync_hister.sync(root, 'http://other:8080', dry_run=True), 0)
 

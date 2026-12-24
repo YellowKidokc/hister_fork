@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -121,24 +120,9 @@ func init() {
 	)
 }
 
-// parseLinkText pulls every http(s) link out of free text such as a pasted
-// list or a .txt file. Links may be separated by newlines, spaces or commas.
-func parseLinkText(text string) []string {
-	out := []string{}
-	for _, field := range strings.FieldsFunc(text, func(r rune) bool {
-		return r == '\n' || r == '\r' || r == ' ' || r == '\t' || r == ','
-	}) {
-		field = strings.Trim(field, "\"'<>()[]")
-		if u, err := url.Parse(field); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != "" {
-			out = append(out, field)
-		}
-	}
-	return out
-}
-
 // collectImportLinks reads links from the request's text field and file.
 func collectImportLinks(r *http.Request) ([]string, error) {
-	links := parseLinkText(r.FormValue("urls"))
+	links := research.LinksInText(r.FormValue("urls"))
 	file, header, err := r.FormFile("file")
 	if err == nil {
 		defer file.Close()
@@ -157,7 +141,7 @@ func collectImportLinks(r *http.Request) ([]string, error) {
 			}
 			links = append(links, fromSheet...)
 		default:
-			links = append(links, parseLinkText(string(raw))...)
+			links = append(links, research.LinksInText(string(raw))...)
 		}
 	} else if !errors.Is(err, http.ErrMissingFile) {
 		return nil, err
@@ -302,6 +286,9 @@ func runLinkImport(ctx context.Context, job *linkImport, cfg *config.Config, idx
 			return
 		}
 		status, err := importOneLink(ctx, cr, cfg, idx, rules, item.URL, job.Label, job.userID)
+		if status == linkFailed && ctx.Err() != nil {
+			return // Stopped by the user; the deferred cleanup marks it skipped.
+		}
 		job.set(i, status, err)
 	}
 	s := job.summary(false)

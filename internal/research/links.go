@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"syscall"
 	"time"
@@ -64,9 +65,11 @@ func ValidateSourceURL(raw string, allowed []string) (*url.URL, error) {
 		return nil, errors.New("invalid URL")
 	}
 	host := strings.ToLower(u.Hostname())
-	if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || host == "" || u.Opaque != "" || u.Fragment != "" {
-		return nil, errors.New("use an HTTP(S) URL without credentials or fragment")
+	if (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || host == "" || u.Opaque != "" {
+		return nil, errors.New("use an HTTP(S) URL without credentials")
 	}
+	// A fragment only selects a position in the page and is never sent.
+	u.Fragment, u.RawFragment = "", ""
 	if u.Port() != "" && u.Port() != "80" && u.Port() != "443" {
 		return nil, errors.New("source URL uses an unsupported port")
 	}
@@ -104,7 +107,45 @@ func SourceHTTP(allowed []string) *http.Client {
 	return c
 }
 
-// SpreadsheetURLs reads CSV/TSV or XLSX cells and hyperlink targets, with
+var linkPattern = regexp.MustCompile(`(?i)https?://[^\s<>"]+`)
+
+// LinksInText pulls every http(s) link out of free text such as a pasted
+// list or a .txt file. Commas and parentheses are kept when they belong to the
+// link, as in https://en.wikipedia.org/wiki/Grace_(theology).
+func LinksInText(text string) []string {
+	out := []string{}
+	for _, match := range linkPattern.FindAllString(text, -1) {
+		for match != "" {
+			link := match
+			match = ""
+			// "https://a,https://b" is two links.
+			if i := strings.Index(strings.ToLower(link), ",http"); i >= 0 && linkPattern.MatchString(link[i+1:]) {
+				link, match = link[:i], link[i+1:]
+			}
+			link = trimLink(link)
+			if u, err := url.Parse(link); err == nil && u.Hostname() != "" {
+				out = append(out, link)
+			}
+		}
+	}
+	return out
+}
+
+// trimLink drops punctuation that surrounds a link instead of belonging to it.
+func trimLink(link string) string {
+	for link != "" {
+		last := link[len(link)-1]
+		unbalanced := (last == ')' && strings.Count(link, ")") > strings.Count(link, "(")) ||
+			(last == ']' && strings.Count(link, "]") > strings.Count(link, "["))
+		if !unbalanced && !strings.ContainsRune(",;'", rune(last)) {
+			break
+		}
+		link = link[:len(link)-1]
+	}
+	return link
+}
+
+// SpreadsheetURLs reads links from a plain text list, or CSV/TSV or XLSX cells and hyperlink targets, with
 // independent ZIP expansion bounds. Formulas/macros are never evaluated.
 func SpreadsheetURLs(name string, raw []byte) ([]string, error) {
 	cells := []string{}
@@ -158,8 +199,13 @@ func SpreadsheetURLs(name string, raw []byte) ([]string, error) {
 				}
 			}
 		}
+	} else if strings.EqualFold(filepath.Ext(name), ".txt") {
+		cells = LinksInText(string(decodeBOM(raw)))
 	} else {
-		r := csv.NewReader(bytes.NewReader(raw))
+		// Excel exports start with a byte order mark, and titles often contain
+		// unescaped quotes.
+		r := csv.NewReader(bytes.NewReader(decodeBOM(raw)))
+		r.LazyQuotes = true
 		r.FieldsPerRecord = -1
 		if strings.EqualFold(filepath.Ext(name), ".tsv") {
 			r.Comma = '\t'

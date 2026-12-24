@@ -343,6 +343,32 @@ func TestDeleteUserByIDAfterRename(t *testing.T) {
 	}
 }
 
+func TestDeleteUserRemovesPrivateRecords(t *testing.T) {
+	testutil.InitModel(t)
+	user, other := testutil.CreateUser(t, "alice"), testutil.CreateUser(t, "bob")
+	for _, id := range []uint{user.ID, other.ID} {
+		if _, err := model.RecordVisit("https://example.com/", id, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := model.CreateResearchJob(id, "Private", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := model.DeleteUserByID(user.ID); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[uint]int{user.ID: 0, other.ID: 1} {
+		visits, err := model.GetVisits("https://example.com/", id, 0, 0)
+		if err != nil || len(visits) != want {
+			t.Errorf("user %d visits = %d, %v; want %d", id, len(visits), err, want)
+		}
+		jobs, err := model.ListResearchJobs(id)
+		if err != nil || len(jobs) != want {
+			t.Errorf("user %d jobs = %d, %v; want %d", id, len(jobs), err, want)
+		}
+	}
+}
+
 func TestGetUserByIDDatabaseError(t *testing.T) {
 	testutil.InitModel(t)
 	user := testutil.CreateUser(t, "alice")

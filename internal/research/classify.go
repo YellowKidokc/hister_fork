@@ -51,7 +51,9 @@ func (s *Store) Classify(ctx context.Context, jobID, docID string, c *Classifier
 		}
 	}
 	var categories []Category
-	if err = s.DB.WithContext(ctx).Find(&categories).Error; err != nil {
+	// Offer only what may be proposed. One protected category in the answer
+	// rejects the whole response.
+	if err = s.DB.WithContext(ctx).Where("auto_allowed AND id NOT IN ?", []string{"inbox", "workbench"}).Find(&categories).Error; err != nil {
 		return err
 	}
 	catalog, _ := json.Marshal(categories)

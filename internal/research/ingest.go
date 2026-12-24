@@ -15,9 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/PuerkitoBio/goquery"
 	"github.com/asciimoo/nogon/config"
-	"github.com/asciimoo/nogon/files/extract"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -27,6 +25,7 @@ const MaxFileBytes = 32 << 20
 // Ingest streams each source to disk, preserves its exact bytes, and records every
 // accepted occurrence, even when an earlier job owns the same content identity.
 func (s *Store) Ingest(ctx context.Context, jobID, name, source, kind string, input io.Reader) (Receipt, error) {
+	name, source = cleanText(name), cleanText(source)
 	var receipt Receipt
 	var job Job
 	if err := s.DB.WithContext(ctx).First(&job, "id = ?", jobID).Error; err != nil {
@@ -68,29 +67,17 @@ func (s *Store) Ingest(ctx context.Context, jobID, name, source, kind string, in
 	if err != nil {
 		return receipt, err
 	}
-	result, extractErr := extract.New(config.PDFParser{}).Extract(ctx, name, raw)
-	if extractErr == nil && result.Text == "" && result.HTML != "" {
-		parsed, e := goquery.NewDocumentFromReader(strings.NewReader(result.HTML))
-		if e != nil {
-			extractErr = e
-		} else {
-			parsed.Find("script,style,noscript").Remove()
-			result.Text = parsed.Find("body").Text()
-			if result.Title == "" {
-				result.Title = parsed.Find("title").Text()
-			}
-		}
+	result, extractErr := ExtractText(ctx, config.PDFParser{}, name, raw)
+	if extractErr != nil {
+		extractErr = fmt.Errorf("%w; source retained for review", extractErr)
 	}
-	if extractErr == nil && strings.TrimSpace(result.Text) == "" {
-		extractErr = errors.New("no extractable text; source retained for review")
-	}
-	title := strings.TrimSpace(result.Title)
+	title := result.Title
 	if title == "" {
 		title = filepath.Base(strings.ReplaceAll(name, "\\", "/"))
 	}
 	doc := Document{ID: id(), SHA256: sum, Name: name, Title: title, Size: n, Path: target, Status: "staged"}
 	if extractErr != nil {
-		doc.ExtractionError = extractErr.Error()
+		doc.ExtractionError = cleanText(extractErr.Error())
 	} else {
 		doc.TextPath = filepath.Join(s.Root, "text", doc.ID+".txt")
 		if err = atomicWrite(doc.TextPath, []byte(result.Text)); err != nil {
@@ -111,8 +98,16 @@ func (s *Store) Ingest(ctx context.Context, jobID, name, source, kind string, in
 		}
 		if inserted.RowsAffected == 0 {
 			var existing Document
-			if e = tx.First(&existing, "sha256 = ?", sum).Error; e != nil {
+			if e = tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&existing, "sha256 = ?", sum).Error; e != nil {
 				return e
+			}
+			if existing.ExtractionError != "" && doc.ExtractionError == "" {
+				// These bytes could not be read before, but can be now.
+				existing.Title, existing.TextPath, existing.ExtractionError = doc.Title, doc.TextPath, ""
+				existing.TextHash, existing.Fingerprints = doc.TextHash, doc.Fingerprints
+				if e = tx.Save(&existing).Error; e != nil {
+					return e
+				}
 			}
 			doc = existing
 			receipt.ExactDuplicate = true
