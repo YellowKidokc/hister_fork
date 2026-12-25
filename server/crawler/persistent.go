@@ -25,6 +25,7 @@ type PersistentCrawler struct {
 	jobID          string
 	robots         *RobotsCache // nil means robots.txt enforcement is disabled
 	skipURLChecker SkipURLChecker
+	backoff        []time.Duration
 }
 
 // NewPersistent creates a crawler that persists its state to the database.
@@ -36,7 +37,7 @@ func NewPersistent(cfg *config.CrawlerConfig, jobID string, robots *RobotsCache,
 	if err != nil {
 		return nil, fmt.Errorf("%s backend: %w", crawlerBackendName(cfg), err)
 	}
-	return &PersistentCrawler{fetcher: f, cfg: cfg, jobID: jobID, robots: robots, skipURLChecker: o.skipURLChecker}, nil
+	return &PersistentCrawler{fetcher: f, cfg: cfg, jobID: jobID, robots: robots, skipURLChecker: o.skipURLChecker, backoff: o.backoff}, nil
 }
 
 // Crawl starts (or resumes) the persistent crawl job identified by jobID.
@@ -148,6 +149,23 @@ func (c *PersistentCrawler) persistentBFS(ctx context.Context, startURL string, 
 		}
 
 		finalURL, htmlContent, links, fetchErr := c.fetcher.fetchPage(ctx, cur.URL)
+		for _, wait := range c.backoff {
+			if !rateLimited(fetchErr) || ctx.Err() != nil {
+				break
+			}
+			log.Info().Str("url", logging.URL(cur.URL)).Dur("wait", wait).Msg("crawler: site asked for fewer requests")
+			select {
+			case <-time.After(wait):
+				finalURL, htmlContent, links, fetchErr = c.fetcher.fetchPage(ctx, cur.URL)
+			case <-ctx.Done():
+			}
+		}
+		if len(c.backoff) > 0 && rateLimited(fetchErr) && ctx.Err() == nil {
+			if err := model.UpdateCrawlURLStatus(cur.ID, model.CrawlURLPending, ""); err != nil {
+				return fmt.Errorf("failed to requeue rate limited URL: %w", err)
+			}
+			return ErrRateLimited
+		}
 		if fetchErr != nil {
 			if ctx.Err() != nil {
 				if err := model.UpdateCrawlURLStatus(cur.ID, model.CrawlURLPending, ""); err != nil {

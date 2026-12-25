@@ -4,6 +4,7 @@ package crawler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net/url"
@@ -34,6 +35,7 @@ type SkipURLChecker func(rawURL string) (bool, error)
 
 type options struct {
 	skipURLChecker SkipURLChecker
+	backoff        []time.Duration
 }
 
 // Option customizes crawler traversal behavior.
@@ -45,6 +47,17 @@ func WithSkipURLChecker(skipURLChecker SkipURLChecker) Option {
 	return func(opts *options) {
 		opts.skipURLChecker = skipURLChecker
 	}
+}
+
+// ErrRateLimited reports that a site kept refusing requests after the crawler
+// slowed down. The refused URL stays queued.
+var ErrRateLimited = errors.New("the site is refusing requests for now")
+
+// WithBackoff makes a persistent crawl wait and try again when a site answers
+// that it is receiving too many requests. After the last wait the crawl stops
+// with ErrRateLimited.
+func WithBackoff(waits ...time.Duration) Option {
+	return func(opts *options) { opts.backoff = waits }
 }
 
 // fetcher is the internal interface implemented by each scraping backend.
@@ -255,6 +268,9 @@ func resolveURL(base *url.URL, href string) (string, error) {
 		return "", nil
 	}
 	abs.Fragment = ""
+	if abs.Path == "" {
+		abs.Path = "/" // The same page as the address without a slash.
+	}
 	return abs.String(), nil
 }
 

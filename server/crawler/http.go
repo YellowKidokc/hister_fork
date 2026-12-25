@@ -4,6 +4,7 @@ package crawler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -16,6 +17,16 @@ import (
 
 // Match the extracted content allowance while bounding downloads before parsing.
 const maxHTMLResponseSize = 32 * 1024 * 1024 // 32 MiB in bytes.
+
+type statusError struct{ code int }
+
+func (e *statusError) Error() string { return fmt.Sprintf("unexpected status %d", e.code) }
+
+// rateLimited reports whether the site asked the crawler to slow down.
+func rateLimited(err error) bool {
+	e, ok := errors.AsType[*statusError](err)
+	return ok && (e.code == http.StatusTooManyRequests || e.code == http.StatusServiceUnavailable)
+}
 
 type httpFetcher struct {
 	client *HTTPClient
@@ -44,7 +55,7 @@ func (f *httpFetcher) fetchPage(ctx context.Context, rawURL string) (string, str
 	}()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", "", nil, fmt.Errorf("unexpected status %d", resp.StatusCode)
+		return "", "", nil, &statusError{code: resp.StatusCode}
 	}
 
 	ct := resp.Header.Get("Content-Type")

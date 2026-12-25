@@ -305,6 +305,41 @@
     });
   }
 
+  let siteHost = $derived.by(() => {
+    try {
+      const page = new URL(sourceTabURL);
+      return /^https?:$/.test(page.protocol) ? page.hostname.replace(/^www\./, '') : '';
+    } catch {
+      return '';
+    }
+  });
+  let startingSite = $state(false);
+
+  // The server fetches the site itself, so the browser can be closed.
+  async function indexSite() {
+    startingSite = true;
+    try {
+      const base = url.endsWith('/') ? url : url + '/';
+      const response = await fetchAPI(base + 'api/collect', {
+        formData: {
+          urls: new URL(sourceTabURL).origin + '/\n' + sourceTabURL,
+          mode: 'site',
+          label: pageLabel,
+        },
+        customHeaders,
+        accessToken,
+      });
+      if (response.status === 404 || response.status === 405)
+        throw new Error('Update your Nogon server to index whole sites.');
+      if (!response.ok) throw new Error('Could not start indexing this site.');
+      setSuccessMessage(`Indexing ${siteHost} on your server. Follow it under Collect in Nogon.`);
+    } catch (error) {
+      setErrorMessage((error as Error).message);
+    } finally {
+      startingSite = false;
+    }
+  }
+
   function saveDefaultLabel() {
     chrome.storage.local.set({ histerLabel: pageLabel }, () => {
       setSuccessMessage('Default label saved');
@@ -509,6 +544,17 @@
         >
           Index this page now
         </Button>
+        {#if siteHost}
+          <Button
+            variant="outline"
+            onclick={indexSite}
+            disabled={startingSite}
+            title={`Index every page of ${siteHost}`}
+            class="border-brutal-border font-outfit hover:border-nogon-indigo mt-2 h-9 w-full border-[3px] text-sm font-bold tracking-wide transition-all hover:shadow-[3px_3px_0_var(--brutal-shadow)]"
+          >
+            {startingSite ? 'Starting…' : 'Index this whole site'}
+          </Button>
+        {/if}
       </div>
 
       <!-- Label section -->

@@ -19,6 +19,19 @@ const (
 	CrawlJobRunning     = "running"
 	CrawlJobCompleted   = "completed"
 	CrawlJobInterrupted = "interrupted"
+
+	// The states below are only used by collections, which the server runs itself.
+	CrawlJobQueued  = "queued"
+	CrawlJobPaused  = "paused"
+	CrawlJobLimit   = "limit"
+	CrawlJobBlocked = "blocked"
+	CrawlJobError   = "error"
+)
+
+// Kinds of collection. Jobs started from the command line have no kind.
+const (
+	CollectionSites = "site"
+	CollectionLinks = "links"
 )
 
 // CrawlURLStatus values.
@@ -37,6 +50,9 @@ type CrawlJob struct {
 	ValidatorRules string    `gorm:"type:text" json:"validator_rules"` // JSON-encoded ValidatorRules
 	Label          string    `json:"label"`
 	Status         string    `json:"status"`
+	Kind           string    `gorm:"not null;default:''" json:"kind,omitempty"`
+	UserID         uint      `gorm:"not null;default:0" json:"user_id,omitempty"`
+	Error          string    `json:"error,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
 	UpdatedAt      time.Time `json:"updated_at"`
 }
