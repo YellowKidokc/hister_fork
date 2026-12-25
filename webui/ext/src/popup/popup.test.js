@@ -258,3 +258,34 @@ test('the popup explains why a draft connection could not be saved', async (t) =
     'http://127.0.0.1:4433/',
   );
 });
+
+test('the popup asks the server to index the whole site', async (t) => {
+  const { context, worker, page } = await openExtension(t);
+  const articleURL = 'https://www.article.example/notes/1?x=2';
+  const requests = [];
+  let status = 202;
+  await worker.evaluate(() => chrome.storage.local.set({ indexingEnabled: false }));
+  await context.route(/^https?:\/\//, (route) => {
+    const request = route.request();
+    if (request.url() === articleURL)
+      return route.fulfill({ contentType: 'text/html', body: '<title>Notes</title>' });
+    if (new URL(request.url()).pathname === '/api/collect') {
+      requests.push(Object.fromEntries(new URLSearchParams(request.postData())));
+      return route.fulfill({ status, json: {} });
+    }
+    return route.fulfill({ json: { user_id: 7 } });
+  });
+  const article = await context.newPage();
+  await article.goto(articleURL);
+  await article.bringToFront();
+  await page.goto(new URL('/popup.html', worker.url()).href);
+  const button = page.getByRole('button', { name: 'Index this whole site' });
+  await button.click();
+  await page.getByText('Indexing article.example on your server.').waitFor();
+  assert.deepEqual(requests, [
+    { urls: `https://www.article.example/\n${articleURL}`, mode: 'site', label: '' },
+  ]);
+  status = 404;
+  await button.click();
+  await page.getByText('Update your Nogon server to index whole sites.').waitFor();
+});

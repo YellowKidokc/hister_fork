@@ -519,6 +519,7 @@ func (r *serverRuntime) generation(cfg *config.Config, idx *indexer.Indexer) (*r
 		g.metrics = metrics.New(ctx, idx)
 		idx.SetMetrics(g.metrics)
 	}
+	g.workers.Go(func() { runCollections(ctx, cfg, idx) })
 	if len(cfg.Indexer.Directories) > 0 {
 		queue := idx.NewFileIndexQueue()
 		// Stop producers before the queue so pending file removals and writes

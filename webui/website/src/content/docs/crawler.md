@@ -20,6 +20,23 @@ The Nogon server must be running while `nogon index` adds documents. Global conn
 such as `--server-url`, `--token`, and `--client-timeout` are covered in the
 [Terminal Client](terminal-client) documentation.
 
+## Collect From the Browser
+
+Open **Collect** in the web application menu to run crawls on the server without a terminal. Paste
+addresses or upload a `.txt`, `.csv`, `.tsv`, or `.xlsx` list, then choose **Whole website** to
+follow links within each site and its subdomains, or **Only these pages**. The browser extension
+offers the same for the open site with **Index this whole site**.
+
+The server works through four collections at a time and waits at least one second between pages of
+each one. It also reads the site's sitemaps. Collections continue after a restart. They stop at the
+page limit, or when a site keeps refusing requests; **Continue** picks up the remaining pages.
+Pages that need a login, and files such as PDFs, are not collected. A page that is already saved
+keeps its saved copy.
+
+**Markdown files** downloads a ZIP archive with one file per page, Obsidian properties for the
+title, source, site, label, and date, and a `_Contents` note that links to every page. **One file**
+puts all pages in a single document. Both work while a collection is still running.
+
 ## Choose an Index Mode
 
 The arguments passed to `nogon index` select one of four modes:

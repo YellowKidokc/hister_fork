@@ -241,6 +241,17 @@ func (d *Document) processRemoteFile(pu *url.URL, ld LanguageDetector, sensitive
 	return nil
 }
 
+// NormalizeURL returns the address under which a web page is stored.
+func NormalizeURL(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	d := &Document{URL: rawURL}
+	d.normalizeWebURL(u)
+	return d.URL
+}
+
 // normalizeWebURL strips the URL fragment and removes UTM tracking parameters.
 func (d *Document) normalizeWebURL(pu *url.URL) {
 	if pu.Fragment != "" {

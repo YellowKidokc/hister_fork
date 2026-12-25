@@ -17,7 +17,10 @@
     { label: 'History', href: 'history', color: 'var(--nogon-indigo)' },
     { label: 'Rules', href: 'rules', color: 'var(--nogon-teal)' },
   ];
-  const addMenuItem = { label: 'Add', href: 'add', color: 'var(--nogon-coral)' };
+  const writeMenuItems = [
+    { label: 'Collect', href: 'collect', color: 'var(--nogon-teal)' },
+    { label: 'Add', href: 'add', color: 'var(--nogon-coral)' },
+  ];
 
   const secondaryItems = [
     { label: 'Help', href: 'help', color: 'var(--nogon-indigo)' },
@@ -128,19 +131,21 @@
         class="border-brutal-border bg-card-surface w-64 rounded-none border-[3px] p-2 shadow-[4px_4px_0_var(--brutal-shadow)]"
       >
         {#if showWriteNav}
-          {@const active = page.route.id === `/${addMenuItem.href}`}
-          <DropdownMenu.Item
-            class="primary-menu-item font-space cursor-pointer rounded-none border-l-4 px-3 py-2.5 text-sm font-extrabold tracking-widest uppercase {active
-              ? 'is-active text-text-brand'
-              : 'text-text-brand-muted'}"
-            style="--menu-color: {addMenuItem.color};"
-          >
-            {#snippet child({ props })}
-              <a {...props} aria-current={active ? 'page' : undefined} href={addMenuItem.href}>
-                {addMenuItem.label}
-              </a>
-            {/snippet}
-          </DropdownMenu.Item>
+          {#each writeMenuItems as item (item.href)}
+            {@const active = page.route.id === `/${item.href}`}
+            <DropdownMenu.Item
+              class="primary-menu-item font-space cursor-pointer rounded-none border-l-4 px-3 py-2.5 text-sm font-extrabold tracking-widest uppercase {active
+                ? 'is-active text-text-brand'
+                : 'text-text-brand-muted'}"
+              style="--menu-color: {item.color};"
+            >
+              {#snippet child({ props })}
+                <a {...props} aria-current={active ? 'page' : undefined} href={item.href}>
+                  {item.label}
+                </a>
+              {/snippet}
+            </DropdownMenu.Item>
+          {/each}
           <DropdownMenu.Separator class="bg-border-brand-muted mx-0 my-2 h-[2px]" />
         {/if}
 

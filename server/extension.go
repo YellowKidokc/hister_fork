@@ -14,6 +14,7 @@ const chromeExtensionOrigin = "chrome-extension://cciilamhchpmbdnniabclekddabkif
 var browserExtensionAPIPaths = map[string]struct{}{
 	"/api/add":      {},
 	"/api/add_pdf":  {},
+	"/api/collect":  {},
 	"/api/config":   {},
 	"/api/rules":    {},
 	"/api/delete":   {},

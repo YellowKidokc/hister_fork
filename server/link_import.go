@@ -121,7 +121,7 @@ func init() {
 }
 
 // collectImportLinks reads links from the request's text field and file.
-func collectImportLinks(r *http.Request) ([]string, error) {
+func collectImportLinks(r *http.Request, limit int) ([]string, error) {
 	links := research.LinksInText(r.FormValue("urls"))
 	file, header, err := r.FormFile("file")
 	if err == nil {
@@ -143,7 +143,7 @@ func collectImportLinks(r *http.Request) ([]string, error) {
 		default:
 			links = append(links, research.LinksInText(string(raw))...)
 		}
-	} else if !errors.Is(err, http.ErrMissingFile) {
+	} else if !errors.Is(err, http.ErrMissingFile) && !errors.Is(err, http.ErrNotMultipart) {
 		return nil, err
 	}
 	seen := map[string]bool{}
@@ -157,8 +157,8 @@ func collectImportLinks(r *http.Request) ([]string, error) {
 	if len(unique) == 0 {
 		return nil, errors.New("no http:// or https:// links found")
 	}
-	if len(unique) > linkImportMaxLinks {
-		return nil, fmt.Errorf("too many links: %d (limit %d per import)", len(unique), linkImportMaxLinks)
+	if len(unique) > limit {
+		return nil, fmt.Errorf("too many links: %d (limit %d per import)", len(unique), limit)
 	}
 	return unique, nil
 }
@@ -171,7 +171,7 @@ func serveStartLinkImport(c *webContext) {
 		http.Error(c.Response, "invalid upload: "+err.Error(), http.StatusBadRequest)
 		return
 	}
-	links, err := collectImportLinks(c.Request)
+	links, err := collectImportLinks(c.Request, linkImportMaxLinks)
 	if err != nil {
 		http.Error(c.Response, err.Error(), http.StatusBadRequest)
 		return
