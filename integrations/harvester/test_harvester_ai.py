@@ -70,6 +70,25 @@ class HarvesterTest(unittest.TestCase):
         self.assertNotIn('duckduckgo.com/y', md)
         self.assertTrue(os.path.exists(os.path.join(out, 'grace_and_mathematics_plan.json')))
 
+    def test_domains_match_whole_hosts(self):
+        self.assertTrue(h.on_domain('https://www.x.com/a', h.SKIP_DOMAINS))
+        self.assertFalse(h.on_domain('https://www.vox.com/a', h.SKIP_DOMAINS))
+        self.assertFalse(h.on_domain('https://example.org/?via=google.com', h.SKIP_DOMAINS))
+        self.assertFalse(h.on_domain('https://knowledge.org/a', ['edge.org']))
+
+    def test_push_keeps_utf8_pages_without_header_charset(self):
+        page = h.requests.Response()
+        page.status_code, page.encoding = 200, 'ISO-8859-1'
+        page.headers['Content-Type'] = 'text/html'
+        page._content = ('<meta charset="utf-8"><p>' + 'agapē, λόγος and χάρις. ' * 20).encode()
+        row = {'url': 'https://example.org', 'title': 't', 'grade': 'A'}
+        with mock.patch.dict(os.environ, {'NOGON_URL': 'http://nogon'}, clear=True), \
+             mock.patch.object(h, 'DELAY', 0), \
+             mock.patch.object(h.session, 'get', return_value=page), \
+             mock.patch.object(h.requests, 'post', return_value=mock.Mock(ok=True)) as post:
+            h.push_to_nogon([row], 'grace')
+        self.assertIn('λόγος', post.call_args.kwargs['json']['html'])
+
     def test_missing_key_exits_cleanly(self):
         with mock.patch.dict(os.environ, {}, clear=True), self.assertRaises(SystemExit):
             h.plan_with_deepseek('x')

@@ -329,7 +329,7 @@ The request related flags are:
 | `--delay N`                  | Wait `N` seconds between requests.                                                 |
 | `--timeout N`                | Set the request timeout in seconds.                                                |
 | `--user-agent VALUE`         | Override the crawler user agent.                                                   |
-| `--no-robots`                | Disable robots.txt checks. By default Nogon follows robots.txt rules.              |
+| `--no-robots`                | Disable robots.txt checks. Already off unless `no_robots` is `false`.              |
 
 For all backend options and configuration examples, see the
 [Crawler Configuration](configuration#crawler-backend-options) reference.

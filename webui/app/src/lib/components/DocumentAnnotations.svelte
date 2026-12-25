@@ -3,7 +3,11 @@
   import { apiFetch } from '#lib/api.js';
   import { Button } from '@nogon/components/ui/button';
 
-  let { endpoint, summaryEndpoint }: { endpoint: string; summaryEndpoint?: string } = $props();
+  let {
+    endpoint,
+    summaryEndpoint,
+    dirty = $bindable(false),
+  }: { endpoint: string; summaryEndpoint?: string; dirty?: boolean } = $props();
 
   let loaded = $state(false);
   let busy = $state(false);
@@ -11,6 +15,14 @@
   let notes = $state('');
   let summary = $state('');
   let status = $state('');
+  let saved = $state('');
+
+  // Lets the preview refuse actions that would reload this form over unsaved edits.
+  const current = $derived(JSON.stringify([tags, notes, summary]));
+  $effect(() => {
+    dirty = loaded && current !== saved;
+    return () => (dirty = false);
+  });
 
   async function load() {
     if (loaded || busy) return;
@@ -23,6 +35,7 @@
       tags = (annotation.tags ?? []).join(', ');
       notes = annotation.notes;
       summary = annotation.summary;
+      saved = JSON.stringify([tags, notes, summary]);
       loaded = true;
     } catch {
       status = 'Could not load annotations.';
@@ -56,10 +69,6 @@
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
-    await persist('Annotations saved.');
-  }
-
-  async function persist(done: string) {
     busy = true;
     status = '';
     try {
@@ -76,7 +85,8 @@
       }
       const annotation = await response.json();
       tags = annotation.tags.join(', ');
-      status = done;
+      saved = JSON.stringify([tags, notes, summary]);
+      status = 'Annotations saved.';
     } catch {
       status = 'Could not save annotations.';
     } finally {

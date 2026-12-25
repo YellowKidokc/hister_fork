@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Locator, type Page } from '@playwright/test';
 import { readFile } from 'node:fs/promises';
 import { mockAPI, original, preview, previewPath } from './fixtures';
 import { emptySearchCapabilities } from '../../src/lib/search-schema';
@@ -325,7 +325,7 @@ test('opening semantic controls leaves missing and malformed browser choices unt
   await expect(
     page.getByRole('slider', { name: 'Similarity threshold', exact: true }),
   ).toHaveAccessibleDescription(/Using instance default \(0\)/);
-  await expect(page.getByRole('checkbox', { name: 'Use semantic search' })).not.toBeChecked();
+  await expect(page.getByRole('checkbox', { name: 'Use semantic search' })).toBeChecked();
   expect(
     await page.evaluate(() =>
       ['hister-semantic-on', 'hister-semantic-threshold', 'hister-semantic-weight'].map((key) =>
@@ -363,6 +363,19 @@ async function expectResultInNewTab(page: Page, open: () => Promise<void>) {
   await tab.close();
 }
 
+// Search titles open the saved copy; History titles still open the original page.
+async function openResult(page: Page, path: string, result: Locator) {
+  await result.click();
+  if (path === '/history') {
+    await expect(page).toHaveURL(original);
+    await page.goBack();
+    return;
+  }
+  await expect(page.getByText('Saved article content', { exact: true })).toBeVisible();
+  await expect(page).not.toHaveURL(original);
+  await page.goto(path);
+}
+
 for (const path of ['/?q=article', '/history']) {
   test(`result links and shortcuts on ${path} follow the browser choice and explicit new tab gestures`, async ({
     page,
@@ -375,9 +388,7 @@ for (const path of ['/?q=article', '/history']) {
 
     await page.goto(path);
     const result = page.locator('[data-result]').getByRole('link', { name: preview.title });
-    await result.click();
-    await expect(page).toHaveURL(original);
-    await page.goBack();
+    await openResult(page, path, result);
     await expect(result).toBeVisible();
     await expectResultInNewTab(page, () => result.click({ modifiers: ['ControlOrMeta'] }));
     await expectResultInNewTab(page, () => page.keyboard.press('Alt+Enter'));
@@ -389,7 +400,8 @@ for (const path of ['/?q=article', '/history']) {
     await page.getByRole('button', { name: 'Use default for Open results in a new tab' }).click();
     await expect(control).toHaveAccessibleDescription('Using instance default (on)');
     await page.goto(path);
-    await expectResultInNewTab(page, () => result.click());
+    await expect(result).toHaveAttribute('target', '_blank');
+    if (path === '/history') await expectResultInNewTab(page, () => result.click());
     await expectResultInNewTab(page, () => page.keyboard.press('Enter'));
   });
 
@@ -433,7 +445,6 @@ for (const path of ['/?q=article', '/history']) {
       } else {
         await expect(page.locator('[data-result]')).toContainText(preview.title);
         await expect(result).toHaveAttribute('aria-busy', 'true');
-        await result.click();
         await page.keyboard.press('Enter');
         await expect(page).toHaveURL(path);
         await expectResultInNewTab(page, () => result.click({ modifiers: ['ControlOrMeta'] }));
@@ -442,7 +453,8 @@ for (const path of ['/?q=article', '/history']) {
       resume.resolve();
     }
     await expect(result).toHaveAttribute('aria-busy', 'false');
-    await expectResultInNewTab(page, () => result.click());
+    if (path === '/history') await expectResultInNewTab(page, () => result.click());
+    else await expectResultInNewTab(page, () => page.keyboard.press('Enter'));
 
     // Another device changes the choice before this tab returns to Nogon.
     saved = { openResultsOnNewTab: false };
@@ -464,7 +476,8 @@ for (const path of ['/?q=article', '/history']) {
       verified.resolve();
     }
     await expect(result).toHaveAttribute('target', '_self');
-    await result.click();
+    if (path === '/history') await result.click();
+    else await page.keyboard.press('Enter');
     await expect(page).toHaveURL(original);
     expect(patches).toEqual(expected);
   });

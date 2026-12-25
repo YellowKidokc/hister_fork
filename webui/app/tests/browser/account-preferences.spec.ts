@@ -151,9 +151,9 @@ test('the inline semantic toggle reports a failed save and retries it in place',
   await expect(page.getByRole('alert')).toHaveCount(0);
   await expect(toggle).toBeEnabled();
   await page.reload();
-  await expect(toggle).toHaveAttribute('aria-pressed', 'true');
+  await expect(toggle).toHaveAttribute('aria-pressed', 'false');
   await expect(confirmation).toHaveCount(0);
-  expect(patches).toEqual([{ useSemanticSearch: true }, { useSemanticSearch: true }]);
+  expect(patches).toEqual([{ useSemanticSearch: false }, { useSemanticSearch: false }]);
 });
 
 for (const scope of ['account', 'browser'] as const) {
@@ -579,6 +579,7 @@ test('a preferences download imports into a fresh browser and preserves its inhe
   await mockAPI(page, { config: { showSuggestions: false, semanticEnabled: true } });
   await page.goto('/preferences');
   await page.getByRole('combobox', { name: 'Theme' }).selectOption('dark');
+  await page.getByRole('checkbox', { name: 'Use semantic search' }).uncheck();
   await page.getByRole('checkbox', { name: 'Use semantic search' }).check();
   await page.getByRole('slider', { name: 'Semantic weight' }).press('Home');
   const [download] = await Promise.all([
@@ -660,6 +661,7 @@ test('guests can export just their explicit personal preferences, including fals
   const suggestions = page.getByRole('checkbox', { name: 'Show suggestions' });
   await suggestions.check();
   await suggestions.uncheck();
+  await page.getByRole('checkbox', { name: 'Use semantic search' }).uncheck();
   await page.getByRole('checkbox', { name: 'Use semantic search' }).check();
   await page.getByRole('slider', { name: 'Semantic weight' }).press('Home');
   await page.getByRole('combobox', { name: 'Theme' }).selectOption('dark');
@@ -964,7 +966,7 @@ test('copying browser preferences distinguishes deliberate semantic choices afte
     route.fulfill({ json: snapshot('initial', {}) }),
   );
   await page.goto('/preferences');
-  await page.getByRole('checkbox', { name: 'Use semantic search' }).check();
+  await page.getByRole('checkbox', { name: 'Use semantic search' }).uncheck();
   const copy = page.getByRole('button', { name: 'Copy preferences from this browser' });
   await expect(copy).toHaveCount(0);
   await page.evaluate(() => localStorage.setItem('hister-semantic-threshold', '0.45'));
@@ -976,7 +978,7 @@ test('copying browser preferences distinguishes deliberate semantic choices afte
   await expect(dialog.getByRole('checkbox', { name: 'Similarity threshold' })).not.toBeChecked();
   await dialog.getByRole('button', { name: 'Cancel' }).click();
   // An older client changed the raw value after this browser recorded the deliberate choice.
-  await page.evaluate(() => localStorage.setItem('hister-semantic-on', 'false'));
+  await page.evaluate(() => localStorage.setItem('hister-semantic-on', 'true'));
   await page.reload();
   await copy.click();
   await expect(dialog.getByRole('checkbox', { name: 'Use semantic search' })).not.toBeChecked();
@@ -1615,7 +1617,7 @@ test('visitors can edit their preferences before searching', async ({ page }) =>
   const search = page.getByRole('region', { name: 'Search', exact: true });
   const control = search.getByRole('checkbox', { name: 'Show suggestions', exact: true });
   await expect(control).toBeChecked();
-  await expect(search.getByText('Using instance default (on)', { exact: true })).toBeVisible();
+  await expect(control).toHaveAccessibleDescription(/Using instance default \(on\)/);
   await control.focus();
   await control.press('Space');
   await expect(control).not.toBeChecked();
@@ -2359,6 +2361,8 @@ test('a visible tab keeps its painted theme until the refreshed account choice a
     });
   });
   await page.goto('/preferences');
+  // The first paint is already dark, so wait for the account choice itself.
+  await expect(page.getByRole('combobox', { name: 'Theme' })).toHaveValue('dark');
   await expect(page.locator('html')).toHaveCSS('color-scheme', 'dark');
   const verify = Promise.withResolvers<void>();
   let checking = false;

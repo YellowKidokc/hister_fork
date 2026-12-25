@@ -197,11 +197,16 @@
   // Bumped after a passage is saved so an open notes form reloads instead of overwriting it.
   let notesVersion = $state(0);
   let noteStatus = $state('');
+  let notesDirty = $state(false);
 
   async function addSelectionToNotes() {
     const text = window.getSelection()?.toString().trim() ?? '';
     if (!text) {
       noteStatus = 'Select a passage first.';
+      return;
+    }
+    if (notesDirty) {
+      noteStatus = 'Save your open notes first.';
       return;
     }
     noteStatus = 'Saving…';
@@ -650,6 +655,7 @@
           {#if $publicConfig?.canWrite && !viewingVersion}
             {#key `${documentId || url}:${notesVersion}`}
               <DocumentAnnotations
+                bind:dirty={notesDirty}
                 endpoint={documentRequestUrl('/document/annotations', url, documentId)}
                 summaryEndpoint={$publicConfig.aiSummaryEnabled
                   ? documentRequestUrl('/document/summary', url, documentId)
