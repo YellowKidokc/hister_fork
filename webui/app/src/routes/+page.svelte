@@ -2583,7 +2583,7 @@
                   {@const updated = r.updated ?? r.added}
                   <article
                     data-result
-                    class="result-card flex w-full scroll-my-[6em] gap-3 transition-colors duration-150"
+                    class="result-card flex w-full scroll-my-[6em] gap-1 transition-colors duration-150 sm:gap-3"
                     class:result-card-active={i === highlightIdx}
                   >
                     <input
@@ -2609,8 +2609,10 @@
                           rel="noopener"
                           onclick={(e) => {
                             // A plain click opens the indexed copy; modifier clicks reach the live page.
+                            // Local files already link to their full preview.
                             if (
                               previewState.available &&
+                              !/^(remote-)?file:/.test(r.url) &&
                               !(e.ctrlKey || e.metaKey || e.shiftKey || e.altKey)
                             ) {
                               highlightIdx = i;

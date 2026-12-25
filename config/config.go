@@ -1690,8 +1690,6 @@ func (r *Rules) IsVersioning(s string) bool {
 	return r.Versioning.Match(s)
 }
 
-// IsSkip reports whether a URL is excluded by the allow or skip rules.
-// A nonempty allow list requires at least one match; skip always takes precedence.
 // adultHost matches hosts of well-known adult sites; it is checked against the host only.
 var adultHost = regexp.MustCompile(`(?i)(^|[.-])(porn\w*|xxx|xvideos|xnxx|xhamster|redtube|youporn|onlyfans|chaturbate|brazzers|hentai\w*|nsfw|livejasmin|stripchat|bongacams|spankbang|fansly|rule34)([.-]|$)|(^|\.)sex\.com$`)
 
@@ -1704,6 +1702,9 @@ func IsAdult(s string) bool {
 	return err == nil && u.Hostname() != "" && adultHost.MatchString(u.Hostname())
 }
 
+// IsSkip reports whether a URL is excluded by the allow or skip rules.
+// A nonempty allow list requires at least one match; skip always takes precedence.
+// Adult sites are skipped unless BlockAdult is false.
 func (r *Rules) IsSkip(s string) bool {
 	if r.BlocksAdult() && IsAdult(s) {
 		return true

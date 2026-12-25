@@ -80,7 +80,7 @@ BASE_FRINGE_DOMAINS = ['fqxi.org', 'vixra.org', 'edge.org', 'santafe.edu', 'scie
                        'philpapers.org']
 BASE_MAINSTREAM_DOMAINS = ['nature.com', 'science.org', 'aps.org']
 SKIP_DOMAINS = ['duckduckgo.com', 'google.com', 'facebook.com', 'twitter.com', 'x.com',
-                'instagram.com', 'pinterest.com', 'amazon.com', 'youtube.com/results']
+                'instagram.com', 'pinterest.com', 'amazon.com']
 
 PLAN_PROMPT = """You plan web research harvests for a framework that unifies physics, \
 information theory, mathematics and Christian theology (Theophysics). The researcher \
@@ -163,13 +163,19 @@ def normalize_plan(raw, topic):
 
 # ------------------------------------------------------------------ scoring
 
+def on_domain(url, domains):
+    """True when the URL's host is one of the domains or a subdomain of it."""
+    host = (urlparse(url).hostname or '').lower()
+    return any(host == d or host.endswith('.' + d)
+               for d in (d.lower().strip().removeprefix('www.') for d in domains) if d)
+
+
 def score_link(plan, url, title, snippet=''):
     text = f'{title} {snippet} {url}'.lower()
-    domain = urlparse(url).netloc.lower()
     score = 50
-    if any(d.lower() in domain for d in plan['fringe_boost_domains']):
+    if on_domain(url, plan['fringe_boost_domains']):
         score += 15
-    if any(d in domain for d in plan['mainstream_penalty_domains']):
+    if on_domain(url, plan['mainstream_penalty_domains']):
         score -= 10
     score += min(sum(kw in text for kw in plan['fringe_boost_keywords']) * 3, 30)
     score -= min(sum(kw in text for kw in plan['mainstream_penalty_keywords']) * 5, 20)
@@ -347,6 +353,8 @@ def push_to_nogon(rows, label):
             page = session.get(r['url'], timeout=30)
             if not page.ok or 'html' not in page.headers.get('Content-Type', ''):
                 continue  # Nogon needs the page body; PDFs and failures are left in Postgres.
+            if 'charset' not in page.headers.get('Content-Type', '').lower():
+                page.encoding = page.apparent_encoding  # requests would assume Latin-1
             resp = requests.post(base.rstrip('/') + '/api/add', headers=headers, timeout=60,
                                  json={'url': r['url'], 'title': r['title'], 'html': page.text,
                                        'label': label})
@@ -396,7 +404,7 @@ def harvest(plan, engines, per_term, store):
         url = (result.get('url') or '').strip()
         if not url.startswith('http') or url in seen:
             return
-        if any(d in url for d in SKIP_DOMAINS):
+        if on_domain(url, SKIP_DOMAINS) or '//www.youtube.com/results' in url:
             return
         seen.add(url)
         if store.exists(url):

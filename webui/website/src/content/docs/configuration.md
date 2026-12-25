@@ -33,7 +33,7 @@ description: 'Explore every configuration section, option, default value, enviro
     {
       name: 'color_scheme',
       type: 'string',
-      defaultValue: 'automatic',
+      defaultValue: 'dark',
       scopes: ['server'],
       description: 'Default web UI color scheme. Supported values are automatic, dark, and light. Choose a personal theme in My preferences or under Appearance in the navigation menu.',
     },
@@ -485,7 +485,7 @@ description: 'Explore every configuration section, option, default value, enviro
     {
       name: 'no_robots',
       type: 'bool',
-      defaultValue: 'false',
+      defaultValue: 'true',
       description: 'Disables robots.txt compliance during crawling.',
     },
   ];
