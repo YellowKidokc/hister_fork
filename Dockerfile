@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # Build the frontend with only the workspaces required by the embedded app.
-FROM node:26-alpine3.24@sha256:6bd9ab43c0ec0190ca7b2d193906cb8b7edf6e7f4afa43ddeccd6452710bffb5 AS frontend
+FROM node:26-alpine3.24@sha256:5ad993aa6dbdfde1ee44f2e9d3cfba127e9985815965d4269b7ade77b54a8392 AS frontend
 
 WORKDIR /app
 
@@ -21,7 +21,7 @@ RUN npm run build --workspace=@nogon/app
 
 # Build a static Go binary. Cache downloads and compiled packages separately so
 # source changes do not force the toolchain to start cold.
-FROM golang:1.27-alpine3.24@sha256:70bd7ddea8b6cbe5d6943cde279d6b67feb10cc924fb9100d1d8757c1575b280 AS builder
+FROM golang:1.27-alpine3.24@sha256:73ccbb50bd7aee45389a12248d61e76f144a841429551fd6208201b535b09868 AS builder
 
 RUN apk add --no-cache gcc musl-dev
 
@@ -50,7 +50,7 @@ RUN --mount=type=cache,id=nogon-go-mod,target=/go/pkg/mod,sharing=locked \
 
 # Fetch a versioned, architecture-specific yt-dlp binary and verify it against
 # the checksums published with that release.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS ytdlp
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS ytdlp
 
 ARG TARGETARCH=amd64
 ARG YT_DLP_VERSION=2026.07.04
@@ -98,7 +98,7 @@ RUN set -eux; \
 
 # Put shared runtime content in one stage so release, root, and debug variants
 # reuse the same immutable layers in the registry and on container hosts.
-FROM alpine:3.24@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf AS runtime
+FROM alpine:3.25@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc AS runtime
 
 LABEL org.opencontainers.image.title="Nogon" \
       org.opencontainers.image.description="Self-hosted browser history search engine" \

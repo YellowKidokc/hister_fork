@@ -3,8 +3,186 @@ import { expect, test, type Page, type WebSocketRoute } from '@playwright/test';
 
 import { mockAPI, original, preview, previewPath } from './fixtures';
 
+const previewGIF = 'R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==';
+
 test.beforeEach(async ({ page }) => {
   await mockAPI(page);
+});
+
+test('remote preview images need permission for each preview unless the user changes the preference', async ({
+  page,
+}) => {
+  const requests: string[] = [];
+  await page.route(/^https:\/\/(?:images|photos)\.example\//, (route) => {
+    requests.push(route.request().url());
+    return route.fulfill({
+      contentType: 'image/gif',
+      body: Buffer.from(previewGIF, 'base64'),
+    });
+  });
+  await page.route('**/api/preview?*', (route) => {
+    const name = new URL(route.request().url()).searchParams.get('url')!.split('/').pop();
+    return route.fulfill({
+      json: {
+        title: 'Archive',
+        content: `<p>Archived text</p>
+          <figure><picture><source srcset="https://images.example/${name}-large"><img alt="Archived photo"></picture><figcaption>Plate 1</figcaption></figure>
+          <a href="/detail"><em>Detail</em> <img src="https://photos.example/${name}-detail"> credits</a>
+          <picture><source srcset="https://images.example/${name}-map"><img alt="Saved map" src="data:image/gif;base64,${previewGIF}"></picture>`,
+      },
+    });
+  });
+  await page.goto(previewPath());
+  await expect(page.getByText('Archived text')).toBeVisible();
+  const load = page.getByRole('button', { name: 'Load remote images' });
+  await expect(load).toBeVisible();
+  const placeholders = page.getByText('Remote image blocked', { exact: true });
+  const figure = page.getByRole('figure').filter({ hasText: 'Plate 1' });
+  await expect(figure.getByText('Remote image blocked', { exact: true })).toBeVisible();
+  await expect(figure.getByText('Archived photo', { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: /Load image/i })).toHaveCount(2);
+  await expect(placeholders).toHaveCount(2);
+  await expect(page.getByRole('img', { name: 'Saved map' })).toHaveJSProperty('naturalWidth', 1);
+  expect(requests).toEqual([]);
+  const marker = figure.getByRole('button', { name: /Load image/i });
+  for (const theme of ['light', 'dark']) {
+    await page.evaluate(
+      (dark) => document.documentElement.classList.toggle('dark', dark),
+      theme === 'dark',
+    );
+    await expect(marker).toHaveCSS('border-top-width', '2px');
+    const [red, green, blue] = await marker.evaluate((el) => {
+      const swatch = document.createElement('canvas').getContext('2d')!;
+      swatch.fillStyle = getComputedStyle(el).borderTopColor;
+      swatch.fillRect(0, 0, 1, 1);
+      return [...swatch.getImageData(0, 0, 1, 1).data];
+    });
+    expect(red).toBeGreaterThan(green);
+    expect(green).toBeGreaterThan(blue);
+    await page.locator('.preview-content').screenshot({
+      animations: 'disabled',
+      path: test.info().outputPath(`blocked-images-${theme}.png`),
+    });
+  }
+  const loadPhoto = figure.getByRole('button', { name: /Load image/i });
+  await loadPhoto.focus();
+  await loadPhoto.press('Enter');
+  await expect(figure.getByAltText('Archived photo')).toHaveJSProperty('naturalWidth', 1);
+  expect(requests).toEqual(['https://images.example/article-large']);
+  await expect(placeholders).toHaveCount(1);
+  await expect(page.getByRole('link', { name: 'Detail', exact: true })).toHaveAttribute(
+    'href',
+    '/detail',
+  );
+  await expect(page.getByRole('link', { name: 'credits', exact: true })).toHaveAttribute(
+    'href',
+    '/detail',
+  );
+  await expect(page.locator('a button')).toHaveCount(0);
+  const previewURL = page.url();
+  await page.getByRole('button', { name: /Load image/i }).click();
+  await expect(page.locator('a[href="/detail"] img')).toHaveJSProperty('naturalWidth', 1);
+  expect(page.url()).toBe(previewURL);
+  expect(requests).toEqual([
+    'https://images.example/article-large',
+    'https://photos.example/article-detail',
+  ]);
+  await load.click();
+  await expect(placeholders).toHaveCount(0);
+  await expect(figure.getByAltText('Archived photo')).toHaveJSProperty('naturalWidth', 1);
+  await expect
+    .poll(() => requests)
+    .toEqual([
+      'https://images.example/article-large',
+      'https://photos.example/article-detail',
+      'https://images.example/article-map',
+    ]);
+  await page.evaluate((path) => {
+    history.pushState({}, '', path);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+  }, previewPath('https://example.com/next'));
+  await expect(load).toBeVisible();
+  await expect(placeholders).toHaveCount(2);
+  expect(requests).toHaveLength(3);
+  await page.goto('/preferences');
+  await page.getByRole('checkbox', { name: 'Block remote preview images' }).uncheck();
+  await page.goto(previewPath('https://example.com/final'));
+  await expect.poll(() => requests.some((url) => url.includes('/final'))).toBe(true);
+  await expect(load).toHaveCount(0);
+  await expect(placeholders).toHaveCount(0);
+});
+
+test('a blocked video thumbnail has a placeholder in its figure', async ({ page }) => {
+  const thumbnail = 'https://images.example/video-thumbnail';
+  let requests = 0;
+  await page.route(thumbnail, (route) => {
+    requests++;
+    return route.fulfill({ contentType: 'image/gif', body: Buffer.from(previewGIF, 'base64') });
+  });
+  await page.route('**/api/preview?*', (route) =>
+    route.fulfill({
+      json: {
+        template: 'video',
+        content: JSON.stringify({ title: 'Field recording', thumbnail, webpageUrl: original }),
+      },
+    }),
+  );
+  await page.goto(previewPath());
+  const figure = page.getByRole('figure');
+  const placeholder = figure.getByText('Remote image blocked', { exact: true });
+  await expect(placeholder).toBeVisible();
+  expect(requests).toBe(0);
+  await figure.getByRole('button', { name: /Load image/i }).click();
+  await expect(figure.getByAltText('Field recording')).toHaveJSProperty('naturalWidth', 1);
+  await expect(placeholder).toHaveCount(0);
+  expect(requests).toBe(1);
+});
+
+test('images sharing a picture in a saved page need separate permission', async ({ page }) => {
+  const requests: string[] = [];
+  await page.route('https://images.example/**', (route) => {
+    requests.push(route.request().url());
+    return route.fulfill({ contentType: 'image/gif', body: Buffer.from(previewGIF, 'base64') });
+  });
+  await page.route('**/api/preview?*', (route) =>
+    route.fulfill({
+      json: {
+        content:
+          '<picture><img alt="First" src="https://images.example/first"><img alt="Second" src="https://images.example/second"></picture>',
+      },
+    }),
+  );
+  await page.goto(previewPath());
+  const controls = page.getByRole('button', { name: /Load image/i });
+  await expect(controls).toHaveCount(2);
+  await controls.filter({ hasText: 'Second' }).click();
+  await expect(page.getByAltText('Second')).toHaveJSProperty('naturalWidth', 1);
+  expect(requests).toEqual(['https://images.example/second']);
+  await expect(controls.filter({ hasText: 'First' })).toBeVisible();
+});
+
+test('loading a video poster keeps the video source and the next image blocked', async ({
+  page,
+}) => {
+  const requests: string[] = [];
+  await page.route('https://media.example/**', (route) => {
+    requests.push(route.request().url());
+    return route.fulfill({ contentType: 'image/gif', body: Buffer.from(previewGIF, 'base64') });
+  });
+  await page.route('**/api/preview?*', (route) =>
+    route.fulfill({
+      json: {
+        content:
+          '<figure><video controls preload="none" poster="https://media.example/poster" src="https://media.example/movie"></video></figure><img src="https://media.example/second">',
+      },
+    }),
+  );
+  await page.goto(previewPath());
+  const figure = page.getByRole('figure');
+  await figure.getByRole('button', { name: /Load image/i }).click();
+  await expect.poll(() => requests).toEqual(['https://media.example/poster']);
+  await expect(figure.locator('video')).not.toHaveAttribute('src');
+  await expect(page.getByRole('button', { name: /Load image/i })).toHaveCount(1);
 });
 
 test('PDF previews show readable pages without overflowing the panel', async ({
@@ -687,6 +865,64 @@ async function mockAccountChoices(page: Page, overrides: Record<string, boolean>
 }
 
 const previewAccount = { authMode: 'user', userId: 7, username: 'alice' };
+
+test('approved remote images stay loaded when saving document details fails', async ({
+  page,
+  isMobile,
+}) => {
+  await mockAPI(page, { config: previewAccount });
+  await mockAccountChoices(page, { expandDocumentDetails: true });
+  const approve = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/preferences', async (route) => {
+    if (route.request().method() !== 'PATCH') return route.fallback();
+    if ('blockRemotePreviewImages' in route.request().postDataJSON().changes) {
+      await approve.promise;
+      return route.fallback();
+    }
+    await release.promise;
+    return route.fulfill({ status: 503 });
+  });
+  let requests = 0;
+  await page.route('https://images.example/photo', (route) => {
+    requests++;
+    return route.fulfill({ contentType: 'image/gif', body: Buffer.from(previewGIF, 'base64') });
+  });
+  await page.route('**/api/preview?*', (route) =>
+    route.fulfill({
+      json: {
+        ...preview,
+        content: '<img alt="Archived photo" src="https://images.example/photo">',
+      },
+    }),
+  );
+  await page.goto('/?q=article');
+  await page.getByRole('button', { name: 'Actions', exact: true }).click();
+  await page.getByRole('link', { name: 'My preferences', exact: true }).click();
+  try {
+    const block = page.getByRole('checkbox', { name: 'Block remote preview images' });
+    await block.uncheck();
+    await expect(block).toHaveAccessibleDescription(/Saving/);
+    await page.goBack();
+    if (isMobile) await page.getByRole('link', { name: 'Preview', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Load remote images' })).toBeVisible();
+    expect(requests).toBe(0);
+  } finally {
+    approve.resolve();
+  }
+  const image = page.getByAltText('Archived photo');
+  await expect(image).toHaveJSProperty('naturalWidth', 1);
+  try {
+    await page.getByRole('button', { name: 'Hide document details' }).click();
+    await expect(page.getByText('Saving “Expand document details”…')).toBeVisible();
+    await expect(image).toBeVisible();
+  } finally {
+    release.resolve();
+  }
+  await expect(page.getByText('Could not save “Expand document details”.')).toBeVisible();
+  await expect(image).toBeVisible();
+  expect(requests).toBe(1);
+});
 
 test('document details share the account choice in the panel, fullscreen and My preferences', async ({
   page,
@@ -1675,6 +1911,62 @@ test('a pinned search survives reload and reruns the query with its filters and 
   await expect(pinned).toHaveCount(0);
 });
 
+test('home links to history only in the primary navigation', async ({ page }) => {
+  await page.goto('/');
+  const recent = page.getByRole('region', { name: 'Recent searches' });
+  await expect(recent.getByRole('button', { name: 'svelte', exact: true })).toBeVisible();
+  await expect(page.getByRole('link', { name: /^(view )?history$/i })).toHaveCount(1);
+  const nav = page.getByRole('navigation', { name: 'Primary' });
+  await nav.getByRole('link', { name: /^history$/i }).click();
+  await expect(page).toHaveURL(/\/history$/);
+});
+
+test('recent searches only show pin and dismiss controls while editing', async ({ page }) => {
+  await page.goto('/');
+  const recent = page.getByRole('region', { name: 'Recent searches' });
+  const edit = recent.getByRole('button', { name: 'Edit', exact: true });
+  const done = recent.getByRole('button', { name: 'Done', exact: true });
+  const pin = recent.getByRole('button', { name: 'Pin search: svelte' });
+  const dismiss = recent.getByRole('button', { name: 'Dismiss recent search: golang' });
+  await expect(recent.getByRole('button', { name: 'svelte', exact: true })).toBeVisible();
+  await expect(pin).toBeHidden();
+  await expect(dismiss).toBeHidden();
+
+  await edit.press('Enter');
+  await expect(pin).toBeVisible();
+  await expect(dismiss).toBeVisible();
+  await dismiss.press('Escape');
+  await expect(edit).toBeFocused();
+  await expect(pin).toBeHidden();
+  await edit.click();
+  await done.click();
+  await expect(dismiss).toBeHidden();
+  await expect(page.getByRole('searchbox')).toHaveValue('');
+});
+
+test('long recent searches fit on home and rerun in full without keeping edit mode', async ({
+  page,
+}) => {
+  const query = 'id:"' + 'a'.repeat(120) + '"';
+  await page.route('**/api/stats', (route) =>
+    route.fulfill({ json: { doc_count: 2, recent_searches: [{ query }] } }),
+  );
+  await page.goto('/');
+  const recent = page.getByRole('region', { name: 'Recent searches' });
+  const edit = recent.getByRole('button', { name: 'Edit', exact: true });
+  const search = recent.getByRole('button', { name: query, exact: true });
+  await expect(search).toHaveText(query);
+  await expect(search).toBeInViewport({ ratio: 1 });
+  await edit.click();
+  await expect(
+    recent.getByRole('button', { name: 'Dismiss recent search: ' + query }),
+  ).toBeInViewport({ ratio: 1 });
+  await search.press('Enter');
+  await expect(page.getByRole('searchbox')).toHaveValue(query);
+  await page.getByRole('button', { name: 'Clear search', exact: true }).click();
+  await expect(edit).toBeVisible();
+});
+
 test('pinning and unpinning a recent search from home updates other open tabs', async ({
   page,
   context,
@@ -1686,6 +1978,7 @@ test('pinning and unpinning a recent search from home updates other open tabs', 
   const pinned = (tab: Page) => tab.getByRole('region', { name: 'Pinned searches' });
   const entry = { name: 'svelte', exact: true };
   await expect(recent(other).getByRole('button', entry)).toBeVisible();
+  await recent(page).getByRole('button', { name: 'Edit', exact: true }).click();
   const pin = recent(page).getByRole('button', { name: 'Pin search: svelte', exact: true });
   await expect(pin).toBeVisible();
   const search = page.getByRole('searchbox');
@@ -1693,6 +1986,7 @@ test('pinning and unpinning a recent search from home updates other open tabs', 
   await search.press('Tab');
   await expect(search).not.toBeFocused();
   await pin.press('Enter');
+  await expect(recent(page).getByRole('button', { name: 'Done', exact: true })).toBeFocused();
   for (const tab of [page, other]) {
     await expect(pinned(tab).getByRole('button', entry)).toBeVisible();
     await expect(recent(tab).getByRole('button', entry)).toHaveCount(0);
@@ -1718,6 +2012,10 @@ test('pinned searches stay with their account and instance in a shared browser',
   };
   const pinned = page.getByRole('region', { name: 'Pinned searches' });
   await home(alice);
+  await page
+    .getByRole('region', { name: 'Recent searches' })
+    .getByRole('button', { name: 'Edit', exact: true })
+    .click();
   await page.getByRole('button', { name: 'Pin search: svelte', exact: true }).click();
   await expect(pinned.getByRole('button', { name: 'svelte', exact: true })).toBeVisible();
   for (const config of [
@@ -1732,7 +2030,36 @@ test('pinned searches stay with their account and instance in a shared browser',
   await expect(pinned.getByRole('button', { name: 'svelte', exact: true })).toBeVisible();
 });
 
-test('recent searches stay visible and can be rerun without hiding controls', async ({ page }) => {
+test('recent searches can be dismissed from home until another visit', async ({ page }) => {
+  let updated = '2026-01-01T10:00:00Z';
+  await page.route('**/api/stats', (route) =>
+    route.fulfill({
+      json: {
+        doc_count: 3,
+        recent_searches: [
+          { id: 1, query: 'svelte', updated_at: updated },
+          { id: 2, query: 'svelte', updated_at: '2026-01-01T09:00:00Z' },
+          { id: 3, query: 'golang' },
+        ],
+      },
+    }),
+  );
+  await page.goto('/');
+  const recent = page.getByRole('region', { name: 'Recent searches' });
+  const search = recent.getByRole('button', { name: 'svelte', exact: true });
+  await recent.getByRole('button', { name: 'Edit', exact: true }).click();
+  await recent.getByRole('button', { name: 'Dismiss recent search: svelte' }).click();
+  await expect(search).toHaveCount(0);
+  await expect(recent.getByRole('button', { name: 'Done', exact: true })).toBeVisible();
+  await page.reload();
+  await expect(recent.getByRole('button', { name: 'golang', exact: true })).toBeVisible();
+  await expect(search).toHaveCount(0);
+  updated = '2026-01-02T10:00:00Z';
+  await page.reload();
+  await expect(search).toBeVisible();
+});
+
+test('recent searches ignore old hidden entries and can be rerun', async ({ page }) => {
   await page.addInitScript(() => {
     localStorage.setItem('deletedSearches', JSON.stringify(['svelte', 'golang']));
   });
@@ -1740,8 +2067,6 @@ test('recent searches stay visible and can be rerun without hiding controls', as
   const recents = page.getByRole('region', { name: 'Recent searches' });
   await expect(recents.getByRole('button', { name: 'svelte', exact: true })).toBeVisible();
   await expect(recents.getByRole('button', { name: 'golang', exact: true })).toBeVisible();
-  await expect(recents.getByRole('button', { name: /hide/i })).toHaveCount(0);
-  await expect(recents).not.toContainText('Hiding searches');
   await page.reload();
   await expect(recents.getByRole('button', { name: 'svelte', exact: true })).toBeVisible();
   await expect(recents.getByRole('button', { name: 'golang', exact: true })).toBeVisible();

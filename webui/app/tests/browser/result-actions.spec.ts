@@ -879,12 +879,18 @@ test('result actions use a bottom sheet on phones and a dropdown on desktop', as
       await page.keyboard.press('Tab');
       await expect(sheet.locator(':focus')).toHaveCount(1);
     }
+    const close = sheet.getByRole('button', { name: 'Close result actions' });
+    await expect(close).toBeFocused();
+    await page.keyboard.press('Shift+Tab');
+    await expect(sheet.getByRole('button', { name: 'Delete result', exact: true })).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(close).toBeFocused();
     await page.keyboard.press('Escape');
     await expect(sheet).toHaveCount(0);
     await expect(trigger).toBeFocused();
     await expect(page).toHaveURL(/q=article/);
     await trigger.click();
-    await sheet.getByRole('button', { name: 'Close result actions' }).click();
+    await close.click();
     await expect(trigger).toBeFocused();
   } else {
     await expect(page.getByRole('menu')).toBeVisible();
@@ -892,6 +898,74 @@ test('result actions use a bottom sheet on phones and a dropdown on desktop', as
     await expect(page.getByRole('dialog')).toHaveCount(0);
   }
 });
+
+for (const example of [
+  {
+    label: 'research',
+    query: 'article domain:example.com',
+    filtered: 'article domain:example.com label:research',
+  },
+  {
+    label: 'project*?',
+    query: 'night OR day sort:date',
+    filtered: '(night OR day) label:project\\*\\? sort:date',
+  },
+  {
+    label: 'Field "A|B" \\ notes',
+    query: 'night OR day sort:date',
+    filtered: '(night OR day) label:"Field \\"A|B\\" \\\\ notes" sort:date',
+  },
+]) {
+  test('result labels filter the current search for ' + example.label, async ({ page }) => {
+    const search = emptySearchCapabilities();
+    search.fields = [{ name: 'label', label: 'Label', kind: 'text', description: '' }];
+    search.sort = {
+      field: 'sort',
+      label: 'Sort',
+      description: '',
+      options: [{ value: 'date', label: 'Newest', visible: true }],
+    };
+    await mockAPI(page, {
+      canWrite: false,
+      config: { public: true, search, hotkeys: { enter: 'open_result' } },
+    });
+    const labeled = { id: 'one', title: 'Notebook', url: original, label: example.label };
+    const other = { id: 'two', title: 'Other page', url: original + '/other' };
+    await page.routeWebSocket('**/search', (socket) => {
+      socket.onMessage((message) => {
+        const documents =
+          JSON.parse(String(message)).text === example.filtered ? [labeled] : [labeled, other];
+        socket.send(JSON.stringify({ documents, total: documents.length }));
+      });
+    });
+
+    await page.goto('/?q=' + encodeURIComponent(example.query));
+    const rows = page.locator('[data-result]');
+    await expect(rows).toHaveCount(2);
+    const label = rows.getByRole('button', {
+      name: 'Filter by label ' + example.label,
+      exact: true,
+    });
+    await expect(label).toHaveAttribute('aria-pressed', 'false');
+    await label.press('Enter');
+    await expect(page.getByRole('searchbox')).toHaveValue(example.filtered);
+    await expect(rows).toHaveCount(1);
+    await expect(label).toHaveAttribute('aria-pressed', 'true');
+    await expect(page).toHaveURL((url) => url.searchParams.get('q') === example.filtered);
+    const chip = page.getByRole('button', {
+      name: 'Remove Label: ' + example.label + ' filter',
+      exact: true,
+    });
+    await expect(chip).toBeVisible();
+    if (example.label === 'research') await label.click();
+    else await chip.click();
+    await expect(rows).toHaveCount(2);
+    await expect(label).toHaveAttribute('aria-pressed', 'false');
+    await expect(page.getByRole('searchbox')).toHaveValue(
+      example.label === 'research' ? example.query : '(night OR day) sort:date',
+    );
+  });
+}
 
 test('the mobile label editor preserves input after failure and updates the result after saving', async ({
   page,
@@ -924,7 +998,8 @@ test('the mobile label editor preserves input after failure and updates the resu
   await expect(editor.getByRole('status')).toHaveText('Label saved.');
   await editor.getByRole('button', { name: 'Back to actions' }).click();
   await page.getByRole('button', { name: 'Close result actions' }).click();
-  await expect(page.locator('[data-result]').getByText('research', { exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Filter by label research' }).click();
+  await expect(page.getByRole('searchbox')).toHaveValue('article label:research');
   expect(bodies).toEqual(Array(3).fill({ url: original, label: 'research' }));
 });
 
@@ -961,8 +1036,9 @@ for (const confirm of [false, true]) {
     page,
     isMobile,
   }) => {
-    await mockAPI(page);
-    const deletions: { dry_run?: boolean }[] = [];
+    const url = original + '?q=*';
+    await mockAPI(page, { url });
+    const deletions: { query: string; dry_run?: boolean }[] = [];
     await page.addInitScript(() => localStorage.setItem('hister-skip-delete-confirm', 'true'));
     let savedRules = '';
     await page.route('**/api/rules', async (route) => {
@@ -986,7 +1062,8 @@ for (const confirm of [false, true]) {
     await expect(confirmation).toBeVisible();
     expect(deletions).toHaveLength(1);
     expect(deletions[0].dry_run).toBe(true);
-    expect(original).toMatch(new RegExp(new URLSearchParams(savedRules).get('skip')!));
+    expect(deletions[0].query).toBe('url:"https://example.com/article\\?q=\\*"');
+    expect(url).toMatch(new RegExp(new URLSearchParams(savedRules).get('skip')!));
     await confirmation
       .getByRole('button', { name: confirm ? 'Delete 2 documents' : 'Cancel', exact: true })
       .click();
@@ -995,6 +1072,7 @@ for (const confirm of [false, true]) {
       await expect(page.locator('[data-result]')).toHaveCount(0);
       expect(deletions).toHaveLength(2);
       expect(deletions[1].dry_run).toBeUndefined();
+      expect(deletions[1].query).toBe(deletions[0].query);
     } else {
       await expect(page.locator('[data-result]')).toHaveCount(1);
       expect(deletions).toHaveLength(1);
@@ -1099,12 +1177,14 @@ test('copy failure is reported and can be retried', async ({ page, context, isMo
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(original);
 });
 
-for (const [query, deletionQuery] of [
+for (const [query, deletionQuery, admin] of [
   ['article', 'article'],
   ['article sort:date', 'article'],
   ['title: sort:date sort:date', 'title: sort:date'],
   ['sort:date', '*'],
-]) {
+  ['article OR manual sort:date', 'article OR manual', true],
+  ['article|manual', 'article|manual', true],
+] as const) {
   test(`delete all matching results confirms and removes six matches for ${query}`, async ({
     page,
   }) => {
@@ -1116,7 +1196,8 @@ for (const [query, deletionQuery] of [
       description: '',
       options: [{ value: 'date', label: 'Date', visible: true }],
     };
-    await mockAPI(page, { config: { search } });
+    const account = admin ? { authMode: 'user', userId: 7, username: 'admin' } : {};
+    await mockAPI(page, { config: { search, ...account } });
     await page.addInitScript(() => localStorage.setItem('hister-skip-delete-confirm', 'true'));
     let documents = Array.from({ length: 6 }, (_, index) => ({
       id: `document-${index}`,
@@ -1153,7 +1234,7 @@ for (const [query, deletionQuery] of [
     await expect(confirmation).toHaveCount(0);
     await expect(page.locator('[data-result]')).toHaveCount(0);
     await expect(page.getByText('0 results', { exact: true })).toBeVisible();
-    expect(requests).toEqual([{ query: deletionQuery }]);
+    expect(requests).toEqual([{ query: deletionQuery, own_only: true }]);
   });
 }
 
@@ -1437,6 +1518,39 @@ test('the single result dialog saves to the account and settings can restore con
   expect(await page.evaluate(() => localStorage.getItem('hister-skip-delete-confirm'))).toBe(
     'true',
   );
+});
+
+test('a rejected request to skip confirmation still asks before deleting a result', async ({
+  page,
+}) => {
+  await mockAPI(page, { config: { authMode: 'user', userId: 7, username: 'alice' } });
+  await page.route('**/api/preferences', (route) => {
+    if (route.request().method() === 'PATCH')
+      return route.fulfill({
+        status: 400,
+        json: { field: 'confirmDeleteResult', error: 'Confirmation required.' },
+      });
+    return route.fulfill({ json: { user_id: 7, revision: '0', overrides: {} } });
+  });
+  let deletions = 0;
+  await page.route('**/api/delete', (route) => {
+    deletions++;
+    return route.fulfill({ json: { deleted: 1 } });
+  });
+  await page.goto('/?q=article');
+  await page.getByRole('button', { name: 'Actions', exact: true }).click();
+  await page.getByRole('link', { name: 'My preferences', exact: true }).click();
+  const ask = page.getByRole('checkbox', { name: confirmDeleteLabel });
+  await expect(ask).toBeChecked();
+  await ask.uncheck();
+  await expect(ask).toHaveAccessibleDescription(/Confirmation required/);
+  await page.goBack();
+  await expect(page.getByRole('alert')).toContainText('Confirmation required.');
+  await openActions(page);
+  await page.getByRole('button', { name: 'Delete result', exact: true }).click();
+  const prompt = page.getByRole('dialog', { name: 'Delete result', exact: true });
+  await expect(prompt.getByRole('alert')).toContainText('Confirmation required.');
+  expect(deletions).toBe(0);
 });
 
 test('an open single result confirmation is dismissed when the account changes', async ({

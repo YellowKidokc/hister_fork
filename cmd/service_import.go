@@ -15,8 +15,10 @@ import (
 
 	"github.com/asciimoo/nogon/client"
 	"github.com/asciimoo/nogon/config"
+	"github.com/asciimoo/nogon/logging"
 	"github.com/asciimoo/nogon/server/crawler"
 	"github.com/asciimoo/nogon/server/document"
+	"github.com/asciimoo/nogon/server/document/detector"
 	"github.com/asciimoo/nogon/server/extractor"
 
 	"github.com/rs/zerolog/log"
@@ -372,7 +374,7 @@ func newServiceImportRuntime(cmd *cobra.Command) (*serviceImportRuntime, error) 
 	}
 	languageDetector := document.LanguageDetector(document.NewNullLanguageDetector())
 	if cfg.Indexer.DetectLanguages {
-		languageDetector = document.NewLanguageDetectorFor(
+		languageDetector = detector.NewFor(
 			cfg.Indexer.Languages,
 			cfg.Indexer.LowAccuracyLanguageDetection(),
 		)
@@ -442,32 +444,32 @@ func newDocumentImporter(
 
 func (imp *documentImporter) Add(ctx context.Context, d *document.Document, contentRequest *serviceContentRequest) {
 	if (imp.options.StartDate != 0 && d.Added < imp.options.StartDate) || (imp.options.EndDate != 0 && d.Added > imp.options.EndDate) {
-		log.Debug().Str("source", imp.source).Str("url", d.URL).Int64("added", d.Added).Msg("Skipping service record outside of date range")
+		log.Debug().Str("source", imp.source).Str("url", logging.URL(d.URL)).Int64("added", d.Added).Msg("Skipping service record outside of date range")
 		imp.stats.Skipped++
 		return
 	}
 	if imp.options.SkipExisting {
 		exists, err := imp.target.DocumentExists(d.URL)
 		if err != nil {
-			log.Warn().Err(err).Str("source", imp.source).Str("url", d.URL).Msg("Failed to check if document exists, skipping")
+			log.Warn().Err(err).Str("source", imp.source).Str("url", logging.URL(d.URL)).Msg("Failed to check if document exists, skipping")
 			imp.stats.Errors++
 			return
 		}
 		if exists {
-			log.Debug().Str("source", imp.source).Str("url", d.URL).Msg("Document already exists, skipping")
+			log.Debug().Str("source", imp.source).Str("url", logging.URL(d.URL)).Msg("Document already exists, skipping")
 			imp.stats.Skipped++
 			return
 		}
 	}
 	if contentRequest != nil {
 		if err := loadServiceContent(ctx, imp.contentFetcher, d, *contentRequest, imp.languageDetector); err != nil {
-			log.Warn().Err(err).Str("source", imp.source).Str("url", d.URL).Msg("Failed to load service content, importing bookmark metadata only")
+			log.Warn().Err(err).Str("source", imp.source).Str("url", logging.URL(d.URL)).Msg("Failed to load service content, importing bookmark metadata only")
 			imp.stats.Errors++
 		}
 	}
 	if d.Favicon == "" && imp.options.FaviconDownloader != nil {
 		if err := imp.options.FaviconDownloader(d); err != nil {
-			log.Debug().Err(err).Str("source", imp.source).Str("url", d.URL).Msg("Failed to download service import favicon")
+			log.Debug().Err(err).Str("source", imp.source).Str("url", logging.URL(d.URL)).Msg("Failed to download service import favicon")
 		}
 	}
 	imp.options.Label.apply(d, imp.source)

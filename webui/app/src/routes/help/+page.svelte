@@ -102,12 +102,14 @@
   ];
 
   const dateExamples: QueryExample[] = [
+    { query: 'added:2026-04', description: 'Documents first indexed in April 2026.' },
+    { query: 'updated:today', description: 'Documents updated since midnight UTC.' },
+    {
+      query: 'updated:2026-04-10..2026-04-12',
+      description: 'Documents updated on April 10, 11 or 12, 2026.',
+    },
     { query: 'added:<7d', description: 'Documents first indexed within the last 7 days.' },
     { query: 'updated:>90d', description: 'Documents not updated for more than 90 days.' },
-    {
-      query: 'updated:>=2026-04-01 updated:<2026-05-01',
-      description: 'Documents updated during April 2026.',
-    },
   ];
 
   const sortExamples: QueryExample[] = [
@@ -225,11 +227,28 @@
           Quote operator words to search for them as text. Put <code>sort:</code> outside groups.
         </p>
         <p class="section-intro">
+          Use <code>\*</code> or <code>\?</code> to find a literal asterisk or question mark. For
+          example, <code>label:project\**</code> matches labels starting with
+          <code>project*</code>. Use <code>title:"C++"</code> to include the plus signs.
+        </p>
+        <p class="section-intro">
           Incomplete queries show an error with a character position, counted from one. Close quotes
           and parentheses, give each field a value, and add a term after each operator. For example,
           complete <code>privacy OR</code> as <code>privacy OR security</code>. Quote literal
           operators, such as <code>"OR"</code>. If an alias expands your query, the position refers
           to the expanded query.
+        </p>
+        <p class="section-intro">
+          Invalid filter values also show an error. For example, use <code>visits:2..4</code> for a
+          range or <code>-visits:1</code> to exclude pages with one visit. To find the words
+          <code>type:pdf</code> in a page, quote the whole expression as <code>"type:pdf"</code>.
+        </p>
+        <p class="section-intro">
+          Turn on <strong>Show suggestions</strong> in Actions to complete fields and values. In
+          <code>type:(web|re)</code>, put the cursor after <code>re</code> and choose
+          <code>remote</code> to keep both alternatives. You can also correct mistyped fields.
+          <code>domian:example.org</code> searches as text until you select
+          <code>domain:example.org</code>.
         </p>
         {@render queryExamples(basicExamples)}
         <div class="mt-4">
@@ -298,6 +317,11 @@
         off
         <strong>Show suggestions</strong> in Actions. Open My preferences and choose
         <strong>Use default</strong> beside it to follow the instance setting again.
+      </p>
+      <p class="section-intro">
+        With semantic search on, <code>privacy site:example.com -label:archived</code> can find related
+        terms such as data protection. Results still have to match the site and exclude archived documents.
+        Searches with only filters, quoted phrases, or wildcard patterns use keyword search alone.
       </p>
       <p class="section-intro">
         Visitors and people using a shared token save choices in this browser. A personal account
@@ -373,16 +397,18 @@
           <h3 class="font-outfit text-xl font-bold">Filter by date</h3>
           <p class="section-intro">
             <code>added:</code> is the first indexing time. <code>updated:</code> is the last update
-            time. Relative values compare elapsed age: <code>&lt;7d</code> means newer than 7 days,
-            and <code>&gt;90d</code> means older than 90 days.
+            time. Use a year, month, day, <code>today</code> or <code>yesterday</code> to match a
+            whole calendar period in UTC. A range includes both ends. Leave one end open with
+            <code>updated:2026-04..</code> or <code>added:..2026-03</code>.
           </p>
           {@render queryExamples(dateExamples)}
           <p class="text-text-brand-secondary mt-4 text-sm leading-relaxed">
             Durations support seconds (<code>s</code>), minutes (<code>m</code>), hours (<code>
               h
-            </code>), days (<code>d</code>), and weeks (<code>w</code>). Absolute dates use
-            <code>YYYY-MM-DD</code> at midnight UTC. Use the following day as an exclusive upper bound
-            to include an entire day.
+            </code>), days (<code>d</code>), and weeks (<code>w</code>). Use
+            <code>updated:&lt;24h</code>
+            for the last 24 hours. A comparison such as <code>added:&gt;=2026-04-01</code> uses midnight
+            UTC on that date.
           </p>
         </div>
         <div>
@@ -407,8 +433,12 @@
       <div>
         <h2 id="aliases-title" class="section-title">Search aliases</h2>
         <p class="section-intro">
-          Aliases replace a keyword with a query expression before a search runs. Define an alias on
-          the Rules page before using it.
+          Define a shortcut on the Rules page. It acts as one group, so <code>-!so</code> excludes the
+          entire match. Aliases also apply to updates and deletions.
+        </p>
+        <p class="section-intro">
+          Use <code>"go"</code> to search for the keyword itself. Quoted phrases and field values
+          such as <code>title:go</code> stay literal. Aliases can include other aliases.
         </p>
         <div class="mt-5 flex flex-wrap gap-x-5 gap-y-3">
           {#if config?.canWrite}

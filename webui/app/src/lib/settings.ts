@@ -120,25 +120,31 @@ export function choiceLabel(schema: SettingSchema, value: string): string {
 }
 
 export function settingValueSummary(schema: SettingSchema, value: unknown): string {
+  // Read only rows can have incomplete metadata. Never fall back to raw JSON.
+  if (!supportsControl(schema)) return 'Value hidden';
   if (schema.sensitivity === 'secret' || schema.sensitivity === 'url')
     return schema.type === 'string' ? secretSummary(value) : 'Value hidden';
-  if (!['none', 'mixed'].includes(schema.sensitivity)) return 'Value hidden';
-  if (schema.type === 'object') {
-    const item = (value ?? {}) as Record<string, unknown>;
-    return schema.properties
-      .map(
-        (property) =>
-          `${property.label}: ${settingValueSummary(property.schema, item[property.name])}`,
-      )
-      .join(' · ');
+  if (value == null) return 'Not available';
+  if (schema.type === 'list') {
+    if (!Array.isArray(value)) return 'Not available';
+    return value.map((item) => settingValueSummary(schema.items, item)).join(', ') || 'Empty';
   }
-  if (schema.type === 'list' && Array.isArray(value))
-    return value.map((item) => settingValueSummary(schema.items, item)).join(', ');
-  if (schema.type === 'dictionary')
-    return Object.entries((value ?? {}) as Record<string, unknown>)
-      .map(([name, item]) => `${name}: ${settingValueSummary(schema.items, item)}`)
-      .join(' · ');
-  if (schema.sensitivity !== 'none') return 'Value hidden';
+  if (schema.type === 'object' || schema.type === 'dictionary') {
+    if (typeof value !== 'object' || Array.isArray(value)) return 'Not available';
+    const record = value as Record<string, unknown>;
+    const entries: string[] = [];
+    if (schema.type === 'object') {
+      for (const { name, label, schema: member } of schema.properties) {
+        if (Object.hasOwn(record, name))
+          entries.push(`${label}: ${settingValueSummary(member, record[name])}`);
+      }
+    } else {
+      for (const [name, item] of Object.entries(record))
+        entries.push(`${name}: ${settingValueSummary(schema.items, item)}`);
+    }
+    return entries.join(' · ') || 'Empty';
+  }
+  if (typeof value === 'object') return 'Value hidden';
   if (schema.control === 'url' && typeof value === 'string' && value) {
     try {
       const url = new URL(value);
@@ -150,7 +156,7 @@ export function settingValueSummary(schema: SettingSchema, value: unknown): stri
   if (schema.control === 'number' && schema.unit && typeof value === 'number')
     return `${value} ${schema.unit}`;
   if (typeof value === 'boolean') return value ? 'Enabled' : 'Disabled';
-  return choiceLabel(schema, String(value ?? ''));
+  return choiceLabel(schema, String(value)) || 'Empty';
 }
 
 export function secretSummary(value: unknown) {
@@ -182,6 +188,7 @@ export interface SettingsState {
   pending_access?: PendingAccess | null;
   pending?: {
     status: 'changed' | 'invalid' | 'unreadable';
+    changed_paths?: string[];
     values?: SettingValue[];
   } | null;
 }
@@ -233,20 +240,27 @@ export function draftSettingValue(field: SettingField, active: SettingValue, edi
   return edit?.action === 'set' ? edit.value : active.value;
 }
 
-export function describeDraftValue(
+export function describeActiveValue(
   field: SettingField,
   active: SettingValue,
-  edit?: SettingEdit,
-  conflicted = false,
+  editable = canEditSetting(field, active),
 ) {
-  const value = draftSettingValue(field, active, edit);
-  if (!edit && value == null && active.secret_present) return 'Value stored (hidden)';
-  if (edit?.action === 'reset' && value === undefined) return 'Use inherited value';
+  const { sensitivity } = field.schema;
+  // Locked and pending mixed values report only whether a secret is stored.
+  const showMembers = sensitivity === 'mixed' && editable && active.value != null;
+  if (sensitivity === 'none' || showMembers) return settingValueSummary(field.schema, active.value);
+  return active.secret_present ? 'Value stored (hidden)' : 'No stored value';
+}
+
+export function describeDraftValue(field: SettingField, edit: SettingEdit, conflicted = false) {
+  if (edit.action === 'reset')
+    return field.default === undefined
+      ? 'Use inherited value'
+      : `Use inherited value (${settingValueSummary(field.schema, field.default)})`;
   // A retained collection or secret reference may belong to a previous schema.
-  if (conflicted && edit?.action === 'set' && value !== null && typeof value === 'object')
+  if (conflicted && edit.value !== null && typeof edit.value === 'object')
     return 'Value hidden until the conflict is resolved';
-  const text = settingValueSummary(field.schema, value) || 'Empty';
-  return edit?.action === 'reset' ? `Use inherited value (${text})` : text;
+  return settingValueSummary(field.schema, edit.value);
 }
 
 // Project the submitted edits separately from the user's selections so undoing
@@ -362,13 +376,6 @@ export interface SettingsReview {
   destination_url?: string;
 }
 
-interface SettingsValidation {
-  revision: string;
-  values: SettingValue[];
-  review?: SettingsReview;
-  requires_confirmation?: boolean;
-}
-
 export interface SettingError {
   path: string;
   code: string;
@@ -386,11 +393,13 @@ export class SettingsError extends Error {
   }
 }
 
-export async function settingsRequest<T>(
-  operation = '',
+export async function fetchSettingsResponse(
+  operation: string,
   draft?: SettingsDraft | SettingsCompletion,
-): Promise<T> {
+  signal?: AbortSignal,
+) {
   const response = await apiFetch(`/settings${operation}`, {
+    signal,
     redirectOnForbidden: false,
     cache: 'no-store',
     ...(draft
@@ -405,57 +414,21 @@ export async function settingsRequest<T>(
   if (!response.ok) {
     throw new SettingsError(
       response.status,
-      body.code ?? '',
-      body.error ?? 'Could not complete the settings request.',
-      body.errors ?? [],
+      body?.code ?? '',
+      body?.error ?? 'Could not complete the settings request.',
+      body?.errors ?? [],
     );
   }
+  return { status: response.status, body };
+}
+
+export async function settingsRequest<T>(
+  operation = '',
+  draft?: SettingsDraft | SettingsCompletion,
+  signal?: AbortSignal,
+): Promise<T> {
+  const { body } = await fetchSettingsResponse(operation, draft, signal);
   return body as T;
-}
-
-export async function readSettingsReview(
-  draft: SettingsDraft,
-  fields: SettingField[],
-): Promise<SettingsReview | undefined> {
-  const validation = await settingsRequest<SettingsValidation>('/validate', draft);
-  if (validation.revision !== draft.revision)
-    throw new SettingsError(
-      409,
-      'stale_revision',
-      'The server validated a different settings revision. No changes were applied.',
-    );
-  if (validation.review) {
-    requireCompleteReview(validation.review, validation.revision === draft.revision);
-    return validation.review;
-  }
-  if (validation.requires_confirmation === false) return;
-  if (
-    validation.requires_confirmation === true ||
-    draft.edits.some((edit) =>
-      fields.some((field) => field.path === edit.path && field.requires_confirmation),
-    )
-  )
-    throw new SettingsError(
-      422,
-      'review_required',
-      'The server did not provide a sensitive change review. No changes were applied.',
-    );
-}
-
-function requireCompleteReview(review: SettingsReview, currentRevision: boolean) {
-  if (
-    ![
-      currentRevision,
-      review.acknowledgment,
-      review.changes?.length,
-      review.consequences?.length,
-    ].every(Boolean)
-  )
-    throw new SettingsError(
-      422,
-      'invalid_review',
-      'The server did not provide a complete review. No changes were applied.',
-    );
 }
 
 export const categoryLabels: Record<string, string> = {

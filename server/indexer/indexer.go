@@ -23,6 +23,7 @@ import (
 	"github.com/asciimoo/nogon/internal/youtubemedia"
 	"github.com/asciimoo/nogon/logging"
 	"github.com/asciimoo/nogon/server/document"
+	"github.com/asciimoo/nogon/server/document/detector"
 	"github.com/asciimoo/nogon/server/extractor"
 	"github.com/asciimoo/nogon/server/indexer/querybuilder"
 	"github.com/asciimoo/nogon/server/indexer/searchschema"
@@ -295,10 +296,6 @@ type documentWritePlan struct {
 	needsEmbedding bool
 }
 
-// documentWriteFunc takes ownership of the plan's pending data. Immediate
-// writes release it on return; staged writes keep it until Save or Discard.
-type documentWriteFunc func(*document.Document, documentWritePlan) error
-
 type addOptions struct {
 	rules *config.Rules
 }
@@ -543,7 +540,7 @@ func openIndexState(basePath string, opts indexOptions, embeddingFingerprint str
 	if !detectLanguages {
 		i.langDetector = document.NewNullLanguageDetector()
 	} else {
-		i.langDetector = document.NewLanguageDetectorFor(opts.Languages, opts.LowAccuracy)
+		i.langDetector = detector.NewFor(opts.Languages, opts.LowAccuracy)
 	}
 	entries, err := os.ReadDir(basePath)
 	if err != nil {
@@ -647,7 +644,7 @@ func (i *Indexer) backfillUpdatedTimestamps(ctx context.Context, batchSize int) 
 			for _, hit := range hits {
 				added, ok := hit.Fields["added"]
 				if !ok {
-					log.Warn().Str("index", name).Str("document", hit.ID).Msg("Backfilling missing updated timestamp with zero because added timestamp is missing")
+					log.Warn().Str("index", name).Str("document", logging.URLsInText(hit.ID)).Msg("Backfilling missing updated timestamp with zero because added timestamp is missing")
 					added = int64(0)
 				}
 				fields := maps.Clone(hit.Fields)
@@ -857,12 +854,12 @@ func (idx *Indexer) reindex(ctx context.Context, basePath string, rules *config.
 					filePath := filepath.Clean(files.FileURLToPath(d.URL))
 					dir := files.FindMatchingDir(dirs, filePath)
 					if !files.DirectoryMatchesPath(dir, filePath) {
-						log.Warn().Str("URL", d.URL).Msg("Skipping document, file no longer matches directory configuration")
+						log.Warn().Str("URL", logging.URL(d.URL)).Msg("Skipping document, file no longer matches directory configuration")
 						continue
 					}
 					ownerID, err := files.FindDirUser(dirs, filePath)
 					if err != nil || ownerID != d.UserID {
-						log.Warn().Err(err).Str("URL", d.URL).Msg("Skipping document, directory owner changed")
+						log.Warn().Err(err).Str("URL", logging.URL(d.URL)).Msg("Skipping document, directory owner changed")
 						continue
 					}
 					if dir.Label != "" {
@@ -870,12 +867,12 @@ func (idx *Indexer) reindex(ctx context.Context, basePath string, rules *config.
 					}
 					reloaded, err := tmpIdx.reloadLocalFile(ctx, filePath, d)
 					if err != nil {
-						log.Warn().Err(err).Str("URL", d.URL).Msg("Skipping document, can't prepare local file")
+						log.Warn().Err(err).Str("URL", logging.URL(d.URL)).Msg("Skipping document, can't prepare local file")
 						continue
 					}
 					d = reloaded
 				}
-				log.Debug().Str("URL", d.URL).Msg("Indexing")
+				log.Debug().Str("URL", logging.URL(d.URL)).Msg("Indexing")
 				d.SetSkipSensitiveCheck(skipSensitiveChecks)
 				origAdded := d.Added
 				origUpdated := d.Updated
@@ -890,7 +887,7 @@ func (idx *Indexer) reindex(ctx context.Context, basePath string, rules *config.
 						log.Warn().Err(err).Str("URL", logging.URL(d.URL)).Msg("Skipping document, extractor aborted")
 						continue
 					} else if errors.Is(err, document.ErrReadFile) {
-						log.Warn().Err(err).Str("Path", d.URL).Msg("Skipping document, can't read file")
+						log.Warn().Err(err).Str("Path", logging.URL(d.URL)).Msg("Skipping document, can't read file")
 						continue
 					} else {
 						return abortReindex(fmt.Errorf("reindex document %q: %w", d.URL, err))
@@ -911,7 +908,7 @@ func (idx *Indexer) reindex(ctx context.Context, basePath string, rules *config.
 						}
 					}
 					if documentRules.IsSkip(d.URL) {
-						log.Info().Str("URL", d.URL).Msg("Dropping URL excluded by allow or skip rules.")
+						log.Info().Str("URL", logging.URL(d.URL)).Msg("Dropping URL excluded by allow or skip rules.")
 						continue
 					}
 				}
@@ -1079,25 +1076,25 @@ func embedDocumentChunks(ctx context.Context, idx *Indexer, d *document.Document
 			return ctx.Err()
 		}
 		if errors.Is(err, context.Canceled) {
-			log.Debug().Str("url", d.URL).Msg("chunk embedding canceled")
+			log.Debug().Str("url", logging.URL(d.URL)).Msg("chunk embedding canceled")
 			return err
 		}
 		var dimensionErr *vectorstore.DimensionMismatchError
 		if allowMissingVectors && !errors.As(err, &dimensionErr) {
-			log.Warn().Err(err).Str("url", d.URL).Msg("chunk embedding failed, keeping keyword entry and skipping vectors")
+			log.Warn().Err(err).Str("url", logging.URL(d.URL)).Msg("chunk embedding failed, keeping keyword entry and skipping vectors")
 			return nil
 		}
-		log.Warn().Err(err).Str("url", d.URL).Msg("chunk embedding failed")
+		log.Warn().Err(err).Str("url", logging.URL(d.URL)).Msg("chunk embedding failed")
 		return err
 	}
 	if len(chunks) == 0 {
 		return nil
 	}
 	if err := idx.vectorStore.PutChunks(d.ID(), d.UserID, chunks); err != nil {
-		log.Warn().Err(err).Str("url", d.URL).Msg("vector store write failed")
+		log.Warn().Err(err).Str("url", logging.URL(d.URL)).Msg("vector store write failed")
 		return err
 	}
-	log.Debug().Str("url", d.URL).Int("chunks", len(chunks)).Dur("duration", time.Since(start)).Msg("embedded document chunks")
+	log.Debug().Str("url", logging.URL(d.URL)).Int("chunks", len(chunks)).Dur("duration", time.Since(start)).Msg("embedded document chunks")
 	return nil
 }
 
@@ -1244,10 +1241,10 @@ func (i *Indexer) AddDocument(d *document.Document) error {
 }
 
 func (i *Indexer) AddDocumentContext(ctx context.Context, d *document.Document, options ...AddOption) error {
-	return i.addDocument(ctx, d, true, newAddOptions(options), i.recordIndexingMetric, i.applyDocumentWrite)
+	return i.addDocument(ctx, d, true, newAddOptions(options), nil)
 }
 
-func (i *Indexer) addDocument(ctx context.Context, d *document.Document, incrementAddCount bool, options addOptions, recordMetric func(string, time.Time), write documentWriteFunc) error {
+func (i *Indexer) addDocument(ctx context.Context, d *document.Document, incrementAddCount bool, options addOptions, batch *MultiBatch) error {
 	start := time.Now()
 	if err := ctx.Err(); err != nil {
 		return err
@@ -1256,7 +1253,7 @@ func (i *Indexer) addDocument(ctx context.Context, d *document.Document, increme
 	// saved override. Automatic updates must still filter newly extracted URLs.
 	ignoreRules := d.IgnoreSkipRules()
 	if !ignoreRules && options.rules.IsSkip(d.URL) {
-		log.Debug().Str("url", d.URL).Msg("skip indexing document excluded by rules")
+		log.Debug().Str("url", logging.URL(d.URL)).Msg("skip indexing document excluded by rules")
 		return nil
 	}
 	plan, err := i.prepareDocumentWrite(ctx, d, incrementAddCount)
@@ -1270,34 +1267,59 @@ func (i *Indexer) addDocument(ctx context.Context, d *document.Document, increme
 		return err
 	}
 	if plan != nil {
-		if err := write(d, *plan); err != nil {
-			return err
-		}
-		if recordMetric != nil {
-			recordMetric(d.Type.String(), start)
+		if batch != nil {
+			if err := batch.applyDocumentWrite(d, *plan); err != nil {
+				return err
+			}
+			batch.recordIndexingMetric(d.Type.String(), start)
+		} else {
+			if err := i.applyDocumentWrite(d, *plan); err != nil {
+				return err
+			}
+			i.recordIndexingMetric(d.Type.String(), start)
 		}
 	}
+	if len(d.ExtraDocuments) == 0 {
+		return nil
+	}
+	// A direct submission saves its parent immediately. All descendants
+	// share one batch, including when the caller supplied a batch.
+	if batch != nil {
+		return batch.addExtraDocuments(ctx, d, options, ignoreRules)
+	}
+	batch = newMultiBatch(i)
+	if err := batch.addExtraDocuments(ctx, d, options, ignoreRules); err != nil {
+		batch.Discard()
+		return err
+	}
+	return batch.Save()
+}
+
+func (b *MultiBatch) addExtraDocuments(ctx context.Context, d *document.Document, options addOptions, ignoreRules bool) error {
 	for _, extra := range d.ExtraDocuments {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		// Extractor output can contain URLs from untrusted HTML. Validate each
 		// extra document before processing can read a local file.
-		if err := i.validateFileDocument(extra); err != nil {
-			log.Warn().Err(err).Str("url", extra.URL).Msg("failed to index extra document")
+		if err := b.indexer.validateFileDocument(extra); err != nil {
+			log.Warn().Err(err).Str("url", logging.URL(extra.URL)).Msg("failed to index extra document")
 			continue
 		}
 		if ignoreRules {
 			extra.SetIgnoreSkipRules(true)
 		}
-		if err := i.addDocument(ctx, extra, false, options, recordMetric, write); err != nil {
+		if d.SkipIndexing && extra.Label == "" {
+			extra.Label = d.Label
+		}
+		if err := b.indexer.addDocument(ctx, extra, false, options, b); err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			log.Warn().Err(err).Str("url", extra.URL).Msg("failed to index extra document")
+			log.Warn().Err(err).Str("url", logging.URL(extra.URL)).Msg("failed to index extra document")
 		}
 	}
-	return nil
+	return ctx.Err()
 }
 
 func (i *Indexer) prepareDocumentWrite(ctx context.Context, d *document.Document, incrementAddCount bool) (*documentWritePlan, error) {
@@ -1425,7 +1447,7 @@ func (i *Indexer) prepareStorageWrite(d *document.Document, state storedDocument
 
 func (i *Indexer) applyDocumentWrite(d *document.Document, plan documentWritePlan) error {
 	defer plan.data.release()
-	log.Debug().Str("URL", d.URL).Msg("item added to index")
+	log.Debug().Str("URL", logging.URL(d.URL)).Msg("item added to index")
 	if err := plan.target.Index(d.ID(), d); err != nil {
 		return err
 	}
@@ -1759,7 +1781,7 @@ func (b *MultiBatch) AddContext(ctx context.Context, d *document.Document, optio
 // addDocumentContext stages a document after its caller has checked its source.
 // Extractor output is still validated separately by addDocument.
 func (b *MultiBatch) addDocumentContext(ctx context.Context, d *document.Document, options ...AddOption) error {
-	return b.indexer.addDocument(ctx, d, b.incrementAddCount, newAddOptions(options), b.recordIndexingMetric, b.applyDocumentWrite)
+	return b.indexer.addDocument(ctx, d, b.incrementAddCount, newAddOptions(options), b)
 }
 
 func (b *MultiBatch) recordIndexingMetric(documentType string, startedAt time.Time) {
@@ -1863,11 +1885,11 @@ func (b *MultiBatch) Save() error {
 			log.Warn().Err(err).Msg("failed to remove downloaded video")
 		}
 		if err := b.indexer.cancelEmbedding(id); err != nil {
-			log.Warn().Err(err).Str("id", id).Msg("failed to cancel embedding job")
+			log.Warn().Err(err).Str("id", logging.URLsInText(id)).Msg("failed to cancel embedding job")
 		}
 		if b.indexer.vectorStore != nil {
 			if err := b.indexer.vectorStore.Delete(id); err != nil {
-				log.Warn().Err(err).Str("id", id).Msg("vector store delete failed")
+				log.Warn().Err(err).Str("id", logging.URLsInText(id)).Msg("vector store delete failed")
 			}
 		}
 	}
@@ -1893,11 +1915,11 @@ func (i *Indexer) Delete(id string) error {
 		log.Warn().Err(err).Msg("failed to remove downloaded video")
 	}
 	if err := i.cancelEmbedding(id); err != nil {
-		log.Warn().Err(err).Str("id", id).Msg("failed to cancel embedding job")
+		log.Warn().Err(err).Str("id", logging.URLsInText(id)).Msg("failed to cancel embedding job")
 	}
 	if i.vectorStore != nil {
 		if err := i.vectorStore.Delete(id); err != nil {
-			log.Warn().Err(err).Str("id", id).Msg("vector store delete failed")
+			log.Warn().Err(err).Str("id", logging.URLsInText(id)).Msg("vector store delete failed")
 		}
 	}
 	for _, k := range htmlKeys {
@@ -2001,11 +2023,11 @@ func (i *Indexer) search(semanticConfig config.SemanticSearch, q *Query) (*Resul
 	if expression.HasSort {
 		q.Sort = expression.Sort
 	}
-	searchQuery, err := q.create(expression.QueryText())
+	plan, err := q.create(expression.QueryText())
 	if err != nil {
 		return nil, err
 	}
-	req := bleve.NewSearchRequest(searchQuery)
+	req := bleve.NewSearchRequest(plan.Keyword)
 	req.Fields = allFields
 
 	if q.FacetsOnly {
@@ -2032,9 +2054,10 @@ func (i *Indexer) search(semanticConfig config.SemanticSearch, q *Query) (*Resul
 
 	if q.PageKey != "" {
 		var after []string
-		if err := json.Unmarshal([]byte(q.PageKey), &after); err == nil {
-			req.SetSearchAfter(after)
+		if err := json.Unmarshal([]byte(q.PageKey), &after); err != nil || len(after) != len(sortDefinition.Fields) {
+			return nil, fmt.Errorf("%w: invalid page key for the selected sort", querybuilder.ErrInvalidQuery)
 		}
+		req.SetSearchAfter(after)
 	}
 
 	if q.Facets {
@@ -2082,11 +2105,9 @@ func (i *Indexer) search(semanticConfig config.SemanticSearch, q *Query) (*Resul
 	}
 
 	// Run semantic search if enabled and the embedding infrastructure is available.
-	semanticText := querybuilder.RemoveStandaloneWildcards(expression.Text)
-	if q.SemanticEnabled && i.embedder != nil && i.vectorStore != nil &&
-		strings.TrimSpace(semanticText) != "" {
+	if plan.SemanticText != "" && i.embedder != nil && i.vectorStore != nil {
 		r.SemanticEnabled = true
-		vec, err := i.embedder.EmbedQuery(context.Background(), semanticText)
+		vec, err := i.embedder.EmbedQuery(context.Background(), plan.SemanticText)
 		if err != nil {
 			log.Warn().Err(err).Msg("semantic query embedding failed")
 		} else {
@@ -2098,56 +2119,10 @@ func (i *Indexer) search(semanticConfig config.SemanticSearch, q *Query) (*Resul
 			vsResults, err := i.vectorStore.Search(vec, resultLimit, threshold, q.UserID)
 			if err != nil {
 				log.Warn().Err(err).Msg("vector store search failed")
-			} else {
-				// Build a set of URLs already in keyword results to avoid duplicating docs.
-				keywordURLs := make(map[string]struct{}, len(matches))
-				for _, d := range matches {
-					keywordURLs[d.URL] = struct{}{}
-				}
-				// Aggregate chunk-level results by doc_id, keeping the best
-				// similarity and the text of the best-matching chunk.
-				type docHit struct {
-					similarity float64
-					chunkText  string
-				}
-				bestByDoc := make(map[string]*docHit)
-				// Preserve insertion order for stable output.
-				var docOrder []string
-				for _, vr := range vsResults {
-					if existing, ok := bestByDoc[vr.DocID]; ok {
-						if vr.Similarity > existing.similarity {
-							existing.similarity = vr.Similarity
-							existing.chunkText = vr.ChunkText
-						}
-					} else {
-						bestByDoc[vr.DocID] = &docHit{
-							similarity: vr.Similarity,
-							chunkText:  vr.ChunkText,
-						}
-						docOrder = append(docOrder, vr.DocID)
-					}
-				}
-				for _, docID := range docOrder {
-					dh := bestByDoc[docID]
-					hit := SemanticHit{
-						DocID:        docID,
-						Similarity:   dh.similarity,
-						MatchedChunk: truncateText(dh.chunkText, i.snippetLength),
-					}
-					// Load text for the preview, and HTML only when requested.
-					d := i.getByDocID(docID, include|resultIncludeText)
-					if d != nil {
-						if (q.DateFrom != 0 && d.Updated < q.DateFrom) || (q.DateTo != 0 && d.Updated > q.DateTo) {
-							continue
-						}
-						if _, inKeyword := keywordURLs[d.URL]; !inKeyword {
-							if !q.IncludeText {
-								d.Text = truncateText(d.Text, i.snippetLength)
-							}
-							hit.Document = d
-						}
-					}
-					r.SemanticHits = append(r.SemanticHits, hit)
+			} else if len(vsResults) > 0 {
+				r.SemanticHits, err = i.semanticHits(r, plan.SemanticFilter, vsResults, include)
+				if err != nil {
+					log.Warn().Err(err).Msg("semantic candidate filtering failed")
 				}
 			}
 		}
@@ -2164,6 +2139,63 @@ func (i *Indexer) search(semanticConfig config.SemanticSearch, q *Query) (*Resul
 	r.Total = max(r.Total, uint64(len(r.Documents))+semanticOnlyCnt)
 
 	return r, nil
+}
+
+func (i *Indexer) semanticHits(r *Results, filter query.Query, candidates []vectorstore.Result, include resultInclude) ([]SemanticHit, error) {
+	// Keep the best chunk per document in the original retrieval order.
+	best := make(map[string]vectorstore.Result)
+	var ids []string
+	for _, candidate := range candidates {
+		previous, found := best[candidate.DocID]
+		if !found {
+			ids = append(ids, candidate.DocID)
+		}
+		if !found || candidate.Similarity > previous.Similarity {
+			best[candidate.DocID] = candidate
+		}
+	}
+
+	// Only return chunks for current documents that pass the same ownership,
+	// date and query filters as keyword results.
+	var allowed query.Query = bleve.NewDocIDQuery(ids)
+	if filter != nil {
+		allowed = bleve.NewConjunctionQuery(allowed, filter)
+	}
+	req := bleve.NewSearchRequestOptions(r.Query.applyFilters(allowed), len(ids), 0, false)
+	req.Fields = allFields
+	res, err := i.searchIndexes(req)
+	if err != nil {
+		return nil, err
+	}
+	byID := make(map[string]*search.DocumentMatch, len(res.Hits))
+	for _, match := range res.Hits {
+		byID[match.ID] = match
+	}
+	keywordURLs := make(map[string]bool, len(r.Documents))
+	for _, d := range r.Documents {
+		keywordURLs[d.URL] = true
+	}
+	var hits []SemanticHit
+	for _, id := range ids {
+		match := byID[id]
+		if match == nil {
+			continue
+		}
+		chunk := best[id]
+		hit := SemanticHit{
+			DocID:        id,
+			Similarity:   chunk.Similarity,
+			MatchedChunk: truncateText(chunk.ChunkText, i.snippetLength),
+		}
+		if url, _ := match.Fields["url"].(string); !keywordURLs[url] {
+			hit.Document = i.resFromHit(match, include|resultIncludeText)
+			if !r.Query.IncludeText {
+				hit.Document.Text = truncateText(hit.Document.Text, i.snippetLength)
+			}
+		}
+		hits = append(hits, hit)
+	}
+	return hits, nil
 }
 
 // GetByURLAndUser returns the document at u owned by uid. The url field is
@@ -2364,21 +2396,31 @@ func (idx *Indexer) resFromHit(h *search.DocumentMatch, include resultInclude) *
 	return d
 }
 
-func (q *Query) create(text string) (query.Query, error) {
-	var sq query.Query
+func (q *Query) create(text string) (querybuilder.SearchPlan, error) {
+	var plan querybuilder.SearchPlan
 	if q.MatchAll {
-		sq = query.NewMatchAllQuery()
+		plan.Keyword = query.NewMatchAllQuery()
 	} else {
 		var err error
-		sq, err = querybuilder.BuildValidated(text)
+		plan, err = querybuilder.BuildSearch(text, q.SemanticEnabled && !q.FacetsOnly)
 		if err != nil {
-			return nil, err
+			return plan, err
 		}
 	}
 
 	if q.DateFrom != 0 && q.DateTo == 0 {
 		q.DateTo = time.Now().Unix()
 	}
+	plan.Keyword = q.applyFilters(plan.Keyword)
+	if !q.MatchAll && len(q.PriorityPatterns) > 0 {
+		var err error
+		plan.Keyword, err = boostPriorityURLs(plan.Keyword, q.PriorityPatterns)
+		return plan, err
+	}
+	return plan, nil
+}
+
+func (q *Query) applyFilters(sq query.Query) query.Query {
 	if dateQuery, ok := q.legacyDateFilterQuery(); ok {
 		sq = bleve.NewConjunctionQuery(sq, dateQuery)
 	}
@@ -2387,11 +2429,7 @@ func (q *Query) create(text string) (query.Query, error) {
 		sq = bleve.NewConjunctionQuery(sq, userDocumentsQuery(q.UserID))
 	}
 
-	if !q.MatchAll && len(q.PriorityPatterns) > 0 {
-		return boostPriorityURLs(sq, q.PriorityPatterns)
-	}
-
-	return sq, nil
+	return sq
 }
 
 // boostPriorityURLs scores only candidates from the original query, preserving

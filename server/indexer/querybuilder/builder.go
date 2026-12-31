@@ -24,21 +24,43 @@ var (
 
 const MaxURLRegexpLength = 4096
 
-// BuildValidated rejects malformed syntax and URL regular expressions before
+// BuildValidated rejects malformed syntax and invalid filter values before
 // compiling the query. It never falls back to a different query language.
 func BuildValidated(s string) (query.Query, error) {
+	plan, err := BuildSearch(s, false)
+	return plan.Keyword, err
+}
+
+// SearchPlan keeps keyword matching and semantic candidate selection tied to
+// the same validated expression and reference time for relative date filters.
+type SearchPlan struct {
+	Keyword        query.Query
+	SemanticText   string
+	SemanticFilter query.Query
+}
+
+func BuildSearch(s string, semantic bool) (SearchPlan, error) {
 	tokens, err := Tokenize(s)
 	if err != nil {
-		return nil, err
+		return SearchPlan{}, err
 	}
 	if err := validateURLRegexps(tokens); err != nil {
-		return nil, err
+		return SearchPlan{}, err
 	}
 	root, err := parseExpression(tokens)
 	if err != nil {
-		return nil, err
+		return SearchPlan{}, err
 	}
-	return buildExpression(root), nil
+	root = simplifyExpression(root)
+	plan := SearchPlan{Keyword: buildExpression(root, false)}
+	if semantic && !hasDocumentID(tokens) {
+		terms, filter := root.splitSemantic(nil)
+		plan.SemanticText = strings.Join(terms, " ")
+		if plan.SemanticText != "" && filter != nil {
+			plan.SemanticFilter = buildExpression(filter, true)
+		}
+	}
+	return plan, nil
 }
 
 func validateURLRegexps(tokens []Token) error {
@@ -74,23 +96,31 @@ func Build(s string) query.Query {
 	return q
 }
 
-// RemoveStandaloneWildcards returns text suitable for semantic embedding.
+// Exact document lookups always bypass semantic search.
+func hasDocumentID(tokens []Token) bool {
+	for _, token := range tokens {
+		if token.Type == TokenField && token.Value == "id" {
+			return true
+		}
+	}
+	return false
+}
+
+// RemoveStandaloneWildcards preserves the legacy text representation of a
+// query. Use BuildSearch for embedding input and mandatory filters.
 func RemoveStandaloneWildcards(s string) string {
 	tokens, err := Tokenize(s)
 	if err != nil {
 		return s
 	}
-	// Semantic hits are merged separately and cannot enforce a document ID filter.
-	for _, token := range tokens {
-		if token.Type == TokenField && token.Value == "id" {
-			return ""
-		}
+	if hasDocumentID(tokens) {
+		return ""
 	}
 	root, err := parseExpression(tokens)
 	if err != nil {
 		return s
 	}
-	return simplifyExpression(root, "").embeddingText()
+	return simplifyExpression(root).embeddingText()
 }
 
 func createCombinedMatchQuery(s string, boost float64) query.Query {
@@ -160,19 +190,56 @@ func buildFieldQuery(field, v string) query.Query {
 }
 
 func caseInsensitiveWildcardRegexp(value string) string {
+	pattern, _ := wildcardRegexp(value, nil, ".")
+	return "(?i)" + pattern
+}
+
+// Bleve's wildcard syntax cannot distinguish a literal star from a wildcard.
+// Quote the literal runs and translate only unescaped operators.
+func wildcardRegexp(value string, literal []int, anyChar string) (string, bool) {
 	var pattern strings.Builder
-	pattern.WriteString("(?i)")
-	for _, r := range value {
-		switch r {
-		case '*':
-			pattern.WriteString(".*")
-		case '?':
-			pattern.WriteByte('.')
-		default:
-			pattern.WriteString(regexp.QuoteMeta(string(r)))
+	start := 0
+	hasStar := false
+	for i, r := range value {
+		if len(literal) > 0 && i == literal[0] {
+			literal = literal[1:]
+			continue
 		}
+		if r != '*' && r != '?' {
+			continue
+		}
+		pattern.WriteString(regexp.QuoteMeta(value[start:i]))
+		pattern.WriteString(anyChar)
+		if r == '*' {
+			pattern.WriteByte('*')
+			hasStar = true
+		}
+		start = i + 1
 	}
-	return pattern.String()
+	pattern.WriteString(regexp.QuoteMeta(value[start:]))
+	return pattern.String(), hasStar
+}
+
+func buildEscapedFieldQuery(field searchschema.FieldDefinition, e *expression) query.Query {
+	pattern, wildcard := wildcardRegexp(e.value, e.literalWildcards, ".")
+	if !wildcard {
+		// In an exact URL the question mark separates the query string.
+		value := e.value
+		if field.NormalizeFilePath {
+			value = normalizeFileURL(value)
+		}
+		q := bleve.NewTermQuery(value)
+		q.SetField(field.IndexField)
+		q.SetBoost(field.Weight)
+		return q
+	}
+	if field.NormalizeFilePath || field.Name == "language" {
+		pattern = "(?i)" + pattern
+	}
+	q := bleve.NewRegexpQuery(pattern)
+	q.SetField(field.IndexField)
+	q.SetBoost(field.Weight)
+	return q
 }
 
 // Language filters use normalized tags, include more specific tags, and keep
@@ -194,11 +261,7 @@ func buildLanguageQuery(field searchschema.FieldDefinition, value string) query.
 			tags = []string{value}
 		}
 	} else {
-		resolved, err := languages.Resolve(value)
-		if err != nil {
-			return query.NewMatchNoneQuery()
-		}
-		tags = languages.StoredTags(resolved.Tag)
+		tags = languages.StoredTags(value)
 	}
 	queries := make([]query.Query, 0, len(tags))
 	for _, tag := range tags {
@@ -228,45 +291,6 @@ func buildQuotedFieldQuery(field, v string) query.Query {
 		return q
 	}
 	return buildFieldQuery(field, v)
-}
-
-func buildNumericRangeQuery(field searchschema.FieldDefinition, v string) (query.Query, bool) {
-	parseBound := func(s string) (*float64, bool) {
-		if s == "" {
-			return nil, true
-		}
-		n, err := strconv.ParseFloat(s, 64)
-		if err != nil {
-			return nil, false
-		}
-		return &n, true
-	}
-
-	var min, max *float64
-	if before, after, ok := strings.Cut(v, ".."); ok {
-		var valid bool
-		min, valid = parseBound(before)
-		if !valid {
-			return nil, false
-		}
-		max, valid = parseBound(after)
-		if !valid {
-			return nil, false
-		}
-	} else {
-		n, err := strconv.ParseFloat(v, 64)
-		if err != nil {
-			return nil, false
-		}
-		min = &n
-		max = &n
-	}
-	if min == nil && max == nil {
-		return nil, false
-	}
-	q := bleve.NewNumericRangeInclusiveQuery(min, max, new(true), new(true))
-	q.SetField(field.IndexField)
-	return q, true
 }
 
 func parseRelativeTimeFilter(v string) (string, int64, bool) {
@@ -311,31 +335,95 @@ func parseAbsoluteDateFilter(v string) (string, int64, bool) {
 	return parts[1], date.Unix(), true
 }
 
+// calendarPeriod returns the start of a UTC calendar period and the first
+// instant after it. Use calendar arithmetic for leap days and month lengths.
+func calendarPeriod(value string, now time.Time) (time.Time, time.Time, bool) {
+	if value == "today" || value == "yesterday" {
+		start := now.UTC().Truncate(24 * time.Hour)
+		if value == "yesterday" {
+			start = start.AddDate(0, 0, -1)
+		}
+		return start, start.AddDate(0, 0, 1), true
+	}
+	var layout string
+	var years, months, days int
+	switch len(value) {
+	case len("2006"):
+		layout, years = "2006", 1
+	case len("2006-01"):
+		layout, months = "2006-01", 1
+	case len(time.DateOnly):
+		layout, days = time.DateOnly, 1
+	default:
+		return time.Time{}, time.Time{}, false
+	}
+	start, err := time.Parse(layout, value)
+	if err != nil {
+		return time.Time{}, time.Time{}, false
+	}
+	return start, start.AddDate(years, months, days), true
+}
+
+func calendarFilter(field, value string, now time.Time) (*numericFilter, bool) {
+	first, last, ranged := strings.Cut(value, "..")
+	var min, max *int64
+	if first != "" {
+		start, end, ok := calendarPeriod(first, now)
+		if !ok {
+			return nil, false
+		}
+		min = new(start.Unix())
+		if !ranged {
+			max = new(end.Unix())
+		}
+	}
+	if last != "" {
+		_, end, ok := calendarPeriod(last, now)
+		if !ok {
+			return nil, false
+		}
+		max = new(end.Unix())
+	}
+	if min != nil && max != nil && *min >= *max {
+		return nil, false
+	}
+	return timestampFilter(field, min, max, true, false)
+}
+
 // BuildTimestampRange creates a numeric timestamp range for an indexed time
 // field. It is shared by query syntax and legacy structured API parameters.
 func BuildTimestampRange(field string, min, max *int64, minInclusive, maxInclusive bool) (query.Query, bool) {
+	filter, ok := timestampFilter(field, min, max, minInclusive, maxInclusive)
+	if !ok {
+		return nil, false
+	}
+	return filter.query(), true
+}
+
+func timestampFilter(field string, min, max *int64, minInclusive, maxInclusive bool) (*numericFilter, bool) {
 	definition, ok := searchschema.Field(field)
 	if !ok || definition.Kind != searchschema.FieldKindTime || (min == nil && max == nil) {
 		return nil, false
 	}
-	var minValue, maxValue *float64
+	filter := &numericFilter{field: definition.IndexField, inclusiveMin: minInclusive, inclusiveMax: maxInclusive}
 	if min != nil {
-		minValue = new(float64)
-		*minValue = float64(*min)
+		filter.min = new(float64(*min))
 	}
 	if max != nil {
-		maxValue = new(float64)
-		*maxValue = float64(*max)
+		filter.max = new(float64(*max))
 	}
-	q := bleve.NewNumericRangeInclusiveQuery(minValue, maxValue, &minInclusive, &maxInclusive)
-	q.SetField(definition.IndexField)
-	return q, true
+	return filter, true
 }
 
-func buildTimeQuery(fieldName, v string, now time.Time) (query.Query, bool) {
-	field, ok := searchschema.Field(fieldName)
-	if !ok || field.Kind != searchschema.FieldKindTime {
-		return nil, false
+func (f *numericFilter) query() query.Query {
+	q := bleve.NewNumericRangeInclusiveQuery(f.min, f.max, &f.inclusiveMin, &f.inclusiveMax)
+	q.SetField(f.field)
+	return q
+}
+
+func parseTimeFilter(fieldName, v string, now time.Time) (*numericFilter, bool) {
+	if !strings.HasPrefix(v, "<") && !strings.HasPrefix(v, ">") {
+		return calendarFilter(fieldName, v, now)
 	}
 	comparison, durationSeconds, relative := parseRelativeTimeFilter(v)
 	var cutoff int64
@@ -377,7 +465,7 @@ func buildTimeQuery(fieldName, v string, now time.Time) (query.Query, bool) {
 	default:
 		return nil, false
 	}
-	return BuildTimestampRange(field.Name, min, max, minInclusive, maxInclusive)
+	return timestampFilter(fieldName, min, max, minInclusive, maxInclusive)
 }
 
 // Matches exact phrases without stopwords
@@ -397,51 +485,43 @@ func createMatchPhraseQuery(s string, boost float64) query.Query {
 	return q
 }
 
-func buildValueQuery(fieldName, value string, phrase bool, now time.Time) query.Query {
+func buildValueQuery(e *expression) query.Query {
+	if e.numeric != nil {
+		return e.numeric.query()
+	}
+	fieldName, value, phrase := e.field, e.value, e.kind == expressionPhrase
 	if strings.HasPrefix(fieldName, "metadata.") {
 		q := bleve.NewTermQuery(value)
 		q.SetField(fieldName)
 		return q
 	}
-	if field, ok := searchschema.Field(fieldName); ok {
+	if fieldName != "" {
+		field, _ := searchschema.Field(fieldName)
 		switch field.Kind {
 		case searchschema.FieldKindDocumentID:
 			return bleve.NewDocIDQuery([]string{value})
 		case searchschema.FieldKindSite:
 			return buildSiteQuery(field, value)
 		case searchschema.FieldKindExists:
-			return buildPresenceQuery(value)
+			return &presenceQuery{Field: value}
 		case searchschema.FieldKindRegexp:
 			return buildURLRegexpQuery(field, value)
-		case searchschema.FieldKindEnum:
-			if v, ok := searchschema.Value(field.ValueSet, value); ok {
-				q := bleve.NewNumericRangeQuery(v.Min, v.Max)
-				q.SetField(field.IndexField)
-				return q
-			}
-		case searchschema.FieldKindNumericRange:
-			if q, ok := buildNumericRangeQuery(field, value); ok {
-				return q
-			}
-		case searchschema.FieldKindTime:
-			if q, ok := buildTimeQuery(field.Name, value, now); ok {
-				return q
-			}
-		case searchschema.FieldKindInteger:
-			if number, err := strconv.ParseUint(value, 10, 64); err == nil {
-				v := float64(number)
-				q := bleve.NewNumericRangeInclusiveQuery(&v, &v, new(true), new(true))
-				q.SetField(field.IndexField)
-				return q
-			}
 		case searchschema.FieldKindText, searchschema.FieldKindKeyword:
+			if field.Phrase && e.requiresLiteralText() {
+				return buildLiteralTextQuery(field.IndexField, e)
+			}
+			if len(e.literalWildcards) > 0 {
+				return buildEscapedFieldQuery(field, e)
+			}
 			if phrase {
 				return buildQuotedFieldQuery(field.Name, value)
 			}
 			return buildFieldQuery(field.Name, value)
 		}
-		// Unknown values keep the existing fallback to ordinary search text.
-		value = fieldName + ":" + value
+		return query.NewMatchNoneQuery()
+	}
+	if e.requiresLiteralText() {
+		return buildLiteralTextQuery("", e)
 	}
 	if phrase {
 		return createMatchPhraseQuery(value, 1)

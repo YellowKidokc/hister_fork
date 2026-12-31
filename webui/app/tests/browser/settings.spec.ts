@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Page, type Route } from '@playwright/test';
 import { mockAPI } from './fixtures';
 import type {
   SettingSchema,
@@ -789,6 +789,30 @@ test('a lost access activation response recovers pending status without another 
   expect(applications).toHaveLength(1);
 });
 
+for (const [description, status, json] of [
+  ['an ordinary save acknowledgment', 200, { saved: true }],
+  ['incomplete confirmation details', 202, { deadline: 'tomorrow' }],
+] as const) {
+  test(`an access change receiving ${description} offers recovery at the reviewed address`, async ({
+    page,
+  }) => {
+    const destination = 'http://localhost:5544/settings';
+    const { applications } = await accessSettingsAPI(page, destination);
+    await page.route('**/api/settings/apply', (route) => {
+      applications.push(route.request().postDataJSON());
+      return route.fulfill({ status, json });
+    });
+    await activateAccess(page);
+    await expect(page.getByRole('link', { name: /Open new address/ })).toHaveAttribute(
+      'href',
+      destination,
+    );
+    await expect(page.getByRole('alert')).toContainText('reviewed address');
+    await expect(notifications(page)).toHaveCount(0);
+    expect(applications).toHaveLength(1);
+  });
+}
+
 test('fresh authentication failures preserve pending access and offer the required OAuth login', async ({
   page,
 }) => {
@@ -1262,7 +1286,7 @@ test('ordinary App and Server controls save one draft and refresh public setting
       state.values.find((value) => value.path === edit.path)!.value = edit.value;
     }
     state.revision = 'revision-2';
-    await route.fulfill({ json: {} });
+    await route.fulfill({ json: { saved: true } });
   });
   await page.goto('/settings');
   const searchURL = page.getByRole('textbox', { name: 'Search engine URL', exact: true });
@@ -1382,6 +1406,37 @@ test('a locked search engine URL stays visible without secret controls', async (
   ).toHaveCount(0);
 });
 
+test('URL credentials stay hidden in current, pending and conflicting settings', async ({
+  page,
+}) => {
+  const { state } = await ordinarySettingsAPI(page);
+  const url = state.values.find((entry) => entry.path === 'app.search_url')!;
+  await page.goto('/settings');
+  const row = page.getByRole('region', { name: 'Search engine URL', exact: true });
+  await row.getByRole('textbox').fill('https://user:draft-password@search.example/?q={query}');
+
+  state.revision = 'revision-2';
+  url.source = { kind: 'file', locked: true, web_selected: true };
+  url.value = 'https://user:active-password@search.example/?q={query}';
+  state.pending = {
+    status: 'changed',
+    changed_paths: [url.path],
+    values: [{ ...url, value: 'https://user:pending-password@search.example/?q={query}' }],
+  };
+  await page.getByRole('button', { name: 'Refresh settings', exact: true }).click();
+  const hidden = 'URL with credentials (hidden)';
+  await expect(row.getByRole('alert')).toContainText(`Your draft: ${hidden}`);
+  await expect(row).toContainText(`Current value: ${hidden}`);
+  await expect(row.getByText(hidden, { exact: true })).toBeVisible();
+  await expect(page.getByRole('region', { name: 'Pending Search engine URL' })).toContainText(
+    hidden,
+  );
+  await page.getByRole('button', { name: '1 unsaved change' }).click();
+  const summary = page.getByRole('region', { name: 'Draft changes' });
+  await expect(summary.getByRole('definition')).toHaveText([hidden, hidden]);
+  await expect(page.getByRole('main')).not.toContainText('-password');
+});
+
 async function patternSettingsAPI(page: Page) {
   const { state } = await settingsAPI(page);
   state.fields.push({
@@ -1431,7 +1486,7 @@ test('sensitive patterns use named expression rows and save with ordinary App ed
     for (const edit of saved.edits)
       state.values.find((value) => value.path === edit.path)!.value = edit.value;
     state.revision = 'revision-2';
-    await route.fulfill({ json: {} });
+    await route.fulfill({ json: { saved: true } });
   });
   await page.goto('/settings');
   await page.getByRole('textbox', { name: 'Subtitle', exact: true }).fill('Pattern settings');
@@ -1671,6 +1726,23 @@ test('pattern rows wrap long names and expressions without hiding their actions'
   await page.screenshot({ path: testInfo.outputPath('long-pattern-row.png') });
 });
 
+test('locked and pending shortcuts show readable action labels', async ({ page }) => {
+  const { state } = await hotkeySettingsAPI(page);
+  const shortcuts = state.values.find((entry) => entry.path === 'hotkeys.web')!;
+  shortcuts.source = { kind: 'file', locked: true, web_selected: false };
+  state.pending = {
+    status: 'changed',
+    changed_paths: [shortcuts.path],
+    values: [{ ...shortcuts, value: { '?': 'show_hotkeys' } }],
+  };
+  await page.goto('/settings?tab=hotkeys');
+  const active = page.getByRole('region', { name: 'Web keyboard shortcuts', exact: true });
+  const pending = page.getByRole('region', { name: 'Pending Web keyboard shortcuts' });
+  await expect(active).toContainText('alt+x: Focus search input');
+  await expect(pending).toContainText('?: Show keyboard shortcuts');
+  await expect(page.getByRole('tabpanel')).not.toContainText(/focus_search_input|show_hotkeys/);
+});
+
 test('web hotkeys use named actions and save a shared draft with working shortcuts', async ({
   page,
 }) => {
@@ -1682,7 +1754,7 @@ test('web hotkeys use named actions and save a shared draft with working shortcu
     state.values.find((value) => value.path === 'hotkeys.web')!.value = hotkeys;
     Object.assign(publicConfig, { hotkeys });
     state.revision = 'revision-2';
-    await route.fulfill({ json: {} });
+    await route.fulfill({ json: { saved: true } });
   });
   await page.goto('/settings');
   await page.getByRole('textbox', { name: 'Title', exact: true }).fill('Shortcuts instance');
@@ -2094,6 +2166,35 @@ test('only semantic settings changed on disk appear in the pending preview', asy
   await expect(
     page.getByRole('region', { name: 'Pending Embedding dimensions', exact: true }),
   ).toHaveCount(0);
+});
+
+test('the pending preview shows a rotated file credential and skips unchanged stored headers', async ({
+  page,
+}) => {
+  const state = await extractionSettingsAPI(page);
+  const values = new Map(state.values.map((entry) => [entry.path, entry]));
+  values.get('semantic_search.enable')!.value = true;
+  const key = values.get('semantic_search.api_key')!;
+  key.source = { kind: 'file', name: 'config.yml', locked: true, web_selected: false };
+  key.editable = false;
+  delete key.value;
+  const headers = values.get('semantic_search.headers')!;
+  headers.source = { kind: 'web', locked: false, web_selected: true };
+
+  // Both API keys are hidden. Only the active headers carry a reference for editing.
+  const pending = structuredClone(state.values);
+  pending.find((entry) => entry.path === headers.path)!.value = { 'x-token': { action: 'keep' } };
+  state.pending = { status: 'changed', values: pending, changed_paths: [key.path] };
+  await page.goto('/settings?tab=semantic_search');
+  await expect(
+    page.getByRole('heading', { name: 'Configuration changes not applied' }),
+  ).toBeVisible();
+  await expect(page.getByRole('region', { name: /^Pending / })).toHaveAccessibleName(
+    'Pending Embedding API key',
+  );
+  await expect(page.getByRole('region', { name: 'Pending Embedding API key' })).toContainText(
+    'Value stored (hidden)',
+  );
 });
 
 test('extractor and semantic controls share one draft with secrets and reindex guidance', async ({
@@ -3290,7 +3391,7 @@ test('validation links focus the affected settings across tabs and preserve the 
   let applied = false;
   await page.route('**/api/settings/apply', (route) => {
     applied = true;
-    return route.fulfill({ json: {} });
+    return route.fulfill({ json: { saved: true } });
   });
   await page.route('**/api/settings/validate', (route) =>
     route.fulfill({
@@ -3637,6 +3738,43 @@ test('stale revisions retain the draft and require conflict resolution after ref
   );
 });
 
+for (const [description, status, body] of [
+  ['truncated JSON', 200, '{"saved":'],
+  ['a negative acknowledgment', 200, '{"saved":false}'],
+  ['a saved acknowledgment with pending status', 202, '{"saved":true}'],
+] as const) {
+  test(`an apply response with ${description} keeps the draft for an explicit retry`, async ({
+    page,
+  }) => {
+    const { state } = await settingsAPI(page);
+    let saves = 0;
+    await page.route('**/api/settings/apply', (route) => {
+      if (++saves === 1) return route.fulfill({ status, contentType: 'application/json', body });
+      state.values[0].value = 'Workshop';
+      return route.fulfill({ json: { saved: true } });
+    });
+    await page.goto('/settings');
+    const title = page.getByRole('textbox', { name: 'Title', exact: true });
+    const save = page.getByRole('button', { name: 'Save and apply', exact: true });
+    await title.fill('Workshop');
+    const reread = page.waitForResponse('**/api/settings');
+    await save.click();
+    await reread;
+    await expect(title).toHaveValue('Workshop');
+    await expect(page.getByRole('alert')).toContainText('Refresh settings');
+    await expect(page.getByRole('button', { name: '1 unsaved change' })).toBeVisible();
+    await expect(notifications(page)).toHaveCount(0);
+    await expect(save).toBeDisabled();
+    await page.getByRole('button', { name: 'Refresh settings', exact: true }).click();
+    await expect(save).toBeEnabled();
+    expect(saves).toBe(1);
+    await save.click();
+    await expect(notifications(page)).toHaveText(['Saved “Title” for this instance.']);
+    await expect(title).toHaveValue('Workshop');
+    expect(saves).toBe(2);
+  });
+}
+
 test('a lost save response rereads active state without replaying the save', async ({ page }) => {
   const { state } = await settingsAPI(page);
   let saves = 0;
@@ -3654,7 +3792,9 @@ test('a lost save response rereads active state without replaying the save', asy
   await page.goto('/settings');
   await page.getByRole('textbox', { name: 'Title', exact: true }).fill('Saved despite disconnect');
   await page.getByRole('button', { name: 'Save and apply', exact: true }).click();
-  await expect(page.getByRole('alert').filter({ hasText: 'response was lost' })).toBeVisible();
+  await expect(
+    page.getByRole('alert').filter({ hasText: 'could not confirm the save' }),
+  ).toBeVisible();
   await expect.poll(() => readsAfterSave).toBeGreaterThan(0);
   await expect(notifications(page)).toHaveCount(0);
   expect(saves).toBe(1);
@@ -3720,6 +3860,49 @@ test('discarding a stale draft preserves the reload requirement without claiming
   await expect(page.getByRole('alert')).toHaveCount(0);
   await title.fill('Fresh draft');
   await expect(save).toBeEnabled();
+});
+
+test('a confirmed save followed by a failed read blocks new saves until refresh', async ({
+  page,
+}) => {
+  const { state } = await settingsAPI(page);
+  const applications: SettingsDraft[] = [];
+  await page.route('**/api/settings/apply', (route) => {
+    const draft: SettingsDraft = route.request().postDataJSON();
+    applications.push(draft);
+    state.revision = `revision-${applications.length + 1}`;
+    for (const edit of draft.edits) {
+      if (edit.action === 'set')
+        state.values.find((field) => field.path === edit.path)!.value = edit.value;
+    }
+    return route.fulfill({ json: { saved: true } });
+  });
+  await page.goto('/settings');
+  const title = page.getByRole('textbox', { name: 'Title', exact: true });
+  const save = page.getByRole('button', { name: 'Save and apply', exact: true });
+  await title.fill('Saved title');
+  await page.route('**/api/settings', (route) => route.fulfill({ status: 500 }), { times: 1 });
+  await save.click();
+  await expect(page.getByRole('alert')).toContainText('Settings were saved');
+  await expect(page.getByText('No unsaved changes')).toBeVisible();
+  await expect(notifications(page)).toHaveCount(0);
+
+  await page.getByRole('textbox', { name: 'Subtitle', exact: true }).fill('Next draft');
+  await expect(save).toBeDisabled();
+  await page.getByRole('button', { name: 'Refresh settings', exact: true }).click();
+  await expect(title).toHaveValue('Saved title');
+  await save.click();
+  await expect(notifications(page)).toHaveText(['Saved “Subtitle” for this instance.']);
+  await expect(page.getByRole('textbox', { name: 'Subtitle', exact: true })).toHaveValue(
+    'Next draft',
+  );
+  expect(applications).toEqual([
+    { revision: 'revision-1', edits: [{ path: 'app.title', action: 'set', value: 'Saved title' }] },
+    {
+      revision: 'revision-2',
+      edits: [{ path: 'app.subtitle', action: 'set', value: 'Next draft' }],
+    },
+  ]);
 });
 
 test('temporary service interruptions recover after save and refresh public configuration', async ({
@@ -3932,6 +4115,81 @@ test('the header logo loads without the backend static file proxy', async ({ pag
     .poll(() => logo.evaluate((img: HTMLImageElement) => img.naturalWidth))
     .toBeGreaterThan(0);
 });
+
+test('leaving during validation discards only that save, even when its response arrives later', async ({
+  page,
+}) => {
+  const { state } = await settingsAPI(page);
+  const validation = Promise.withResolvers<Route>();
+  await page.route('**/api/settings/validate', (route) => validation.resolve(route), { times: 1 });
+  const savedTitles: string[] = [];
+  await page.route('**/api/settings/apply', (route) => {
+    const title = route.request().postDataJSON().edits[0].value;
+    state.values[0].value = title;
+    savedTitles.push(title);
+    return route.fulfill({ json: { saved: true } });
+  });
+
+  await page.goto('/settings');
+  const title = page.getByRole('textbox', { name: 'Title', exact: true });
+  const save = page.getByRole('button', { name: 'Save and apply', exact: true });
+  await title.fill('Discarded title');
+  await save.click();
+  const firstValidation = await validation.promise;
+  page.once('dialog', (dialog) => dialog.accept());
+  await page.getByRole('link', { name: 'My preferences', exact: true }).click();
+  await expect(page.getByRole('heading', { name: 'My preferences', exact: true })).toBeVisible();
+  await firstValidation.fulfill({ json: { revision: state.revision, values: state.values } });
+
+  await page.getByRole('link', { name: 'Instance settings', exact: true }).click();
+  await title.fill('New title');
+  await save.click();
+  await expect(notifications(page)).toHaveText(['Saved “Title” for this instance.']);
+  expect(savedTitles).toEqual(['New title']);
+});
+
+for (const leave of [false, true]) {
+  test(`navigation after apply explains that the save was sent when ${leave ? 'leaving' : 'staying'}`, async ({
+    page,
+  }) => {
+    const { state } = await settingsAPI(page);
+    const apply = Promise.withResolvers<Route>();
+    let submissions = 0;
+    await page.route('**/api/settings/apply', (route) => {
+      submissions++;
+      apply.resolve(route);
+    });
+    await page.goto('/settings');
+    const title = page.getByRole('textbox', { name: 'Title', exact: true });
+    await title.fill('Submitted title');
+    await page.getByRole('button', { name: 'Save and apply', exact: true }).click();
+    const submitted = await apply.promise;
+    const warning = Promise.withResolvers<string>();
+    page.once('dialog', async (dialog) => {
+      warning.resolve(dialog.message());
+      if (leave) await dialog.accept();
+      else await dialog.dismiss();
+    });
+    await page.getByRole('link', { name: 'My preferences', exact: true }).click();
+    expect(await warning.promise).toContain('already been sent');
+    await expect(
+      page.getByRole('heading', {
+        name: leave ? 'My preferences' : 'Instance settings',
+        exact: true,
+      }),
+    ).toBeVisible();
+    state.values[0].value = submitted.request().postDataJSON().edits[0].value;
+    await submitted.fulfill({ json: { saved: true } });
+    if (leave) {
+      await page.getByRole('link', { name: 'Instance settings', exact: true }).click();
+      await expect(title).toHaveValue('Submitted title');
+      await expect(notifications(page)).toHaveCount(0);
+    } else {
+      await expect(notifications(page)).toHaveText(['Saved “Title” for this instance.']);
+    }
+    expect(submissions).toBe(1);
+  });
+}
 
 test('leaving an unsaved draft through the home link warns only once', async ({ page }) => {
   await settingsAPI(page);
@@ -5156,6 +5414,29 @@ test('new crawler cookies accept a value directly and preserve existing secrets'
       ],
     },
   ]);
+});
+
+test('a conflict keeps a secret draft hidden when the new schema describes plain text', async ({
+  page,
+}) => {
+  const state = await crawlerSettingsAPI(page);
+  const proxy = state.fields.find((field) => field.path === 'crawler.proxy')!;
+  await page.goto('/settings?tab=crawler');
+  const row = page.getByRole('region', { name: proxy.label, exact: true });
+  await row.getByLabel(proxy.label, { exact: true }).fill('private-proxy-draft');
+
+  state.revision = 'revision-2';
+  proxy.schema = { type: 'string', control: 'text', sensitivity: 'none', collection: 'none' };
+  const active = state.values.find((entry) => entry.path === proxy.path)!;
+  active.value = 'Managed proxy';
+  active.source = { kind: 'file', locked: true, web_selected: true };
+  await page.getByRole('button', { name: 'Refresh settings', exact: true }).click();
+  const hidden = 'Value hidden until the conflict is resolved';
+  await expect(row.getByRole('alert')).toContainText(hidden);
+  await page.getByRole('button', { name: '1 unsaved change' }).click();
+  const summary = page.getByRole('region', { name: 'Draft changes' });
+  await expect(summary.getByRole('definition')).toHaveText(['Managed proxy', hidden]);
+  await expect(page.getByRole('main')).not.toContainText('private-proxy-draft');
 });
 
 test('an empty crawler proxy accepts a URL directly and offers actions only after saving', async ({

@@ -72,7 +72,6 @@
   import HomeResearch from '#lib/components/HomeResearch.svelte';
   import { Input } from '@nogon/components/ui/input';
   import { Button } from '@nogon/components/ui/button';
-  import { Badge } from '@nogon/components/ui/badge';
   import { Separator } from '@nogon/components/ui/separator';
   import * as Dialog from '@nogon/components/ui/dialog';
   import * as Card from '@nogon/components/ui/card';
@@ -94,6 +93,7 @@
     Star,
     Pin,
     PinOff,
+    Pencil,
     Globe,
     Eye,
     Trash2,
@@ -181,7 +181,6 @@
   let compositionEndPending = $state(false);
   let compositionEndFrame: number | undefined;
   let compositionStartedOnHome = $state(false);
-  let autocomplete = $state('');
   let queryCursor = $state(0);
   let querySuggestionOpen = $state(false);
   let querySuggestionIndex = $state(0);
@@ -225,7 +224,9 @@
   const preferences = getPreferences();
   const resultLinks = new ResultLinks();
   const suggestionsPreference = $derived(preferences.read('showSuggestions'));
-  const showSuggestions = $derived(preferences.status !== 'loading' && suggestionsPreference.value);
+  const showSuggestions = $derived(
+    preferences.sessionStatus !== 'loading' && suggestionsPreference.value,
+  );
 
   const previewState = new PreviewState({
     panelPreference: 'openSearchPanel',
@@ -252,6 +253,9 @@
   const searchPending = $derived(
     !!query && (searchInProgress || currentSearchMessage !== completedSearchMessage),
   );
+  const autocomplete = $derived(
+    query && !searchPending ? (lastResults?.query_suggestion ?? '') : '',
+  );
   const isSearchLoading = $derived(searchPending && connectionState !== 'disconnected');
 
   let deleteDialog: ReturnType<typeof DeleteResultDialog>;
@@ -261,17 +265,27 @@
   let deleteError: string | null = $state(null);
   let deleteErrorTimer: any = null;
 
-  let recentSearches: string[] = $state([]);
+  let recentItems = $state.raw<HistoryItem[]>([]);
+  const recentSearches = $derived(recentItems.map((item) => item.query));
+  let editingRecents = $state(false);
+  let editRecentsButton: HTMLButtonElement | undefined = $state();
+  let dismissed = $state.raw<string[]>([]);
   let pinnedSearches = $state.raw<string[]>([]);
-  const pinPrefix = $derived.by(() => {
+  const homeScope = $derived.by(() => {
     const config = $publicConfig;
     if (!config) return null;
     const owner = config.authenticated ? (config.userId ?? 'instance') : 'guest';
-    return `nogon-pinned-search:${JSON.stringify([config.basePath || '/', owner])}:`;
+    return JSON.stringify([config.basePath || '/', owner]);
   });
+  const pinPrefix = $derived(homeScope ? `nogon-pinned-search:${homeScope}:` : null);
+  const dismissedKey = $derived(homeScope ? `nogon-dismissed-searches:${homeScope}` : null);
   const currentSearchPinned = $derived(pinnedSearches.includes(query.trim()));
   const recentUnpinnedSearches = $derived(
-    [...new Set(recentSearches)]
+    [
+      ...new Set(
+        recentItems.filter((item) => !dismissed.includes(visitKey(item))).map((item) => item.query),
+      ),
+    ]
       .filter((search) => !pinnedSearches.includes(search.trim()))
       .slice(0, 8),
   );
@@ -289,9 +303,7 @@
 
   let heroTitleEl: HTMLElement | undefined = $state();
   let searchBoxEl: HTMLElement | undefined = $state();
-  let statsRowEl: HTMLElement | undefined = $state();
   let kbdEl: HTMLElement | null = $state(null);
-  let underlineEl: HTMLElement | undefined = $state();
 
   const querySuggestionListId = 'query-suggestions';
   const queryFacetContext = $derived(facetSuggestionContext(query, queryCursor, config.search));
@@ -345,9 +357,9 @@
 
   const tips: TipPart[][] = [
     [
-      { type: 'text', value: 'Press' },
-      { type: 'hotkey', action: 'focus_search_input' },
-      { type: 'text', value: 'to focus search anywhere' },
+      { type: 'text', value: 'Search for' },
+      { type: 'code', value: '*' },
+      { type: 'text', value: 'to browse all indexed documents' },
     ],
     [
       { type: 'text', value: 'Use' },
@@ -363,6 +375,11 @@
       { type: 'text', value: 'Use' },
       { type: 'code', value: 'domain:example.com' },
       { type: 'text', value: 'to search within a specific domain' },
+    ],
+    [
+      { type: 'text', value: 'Use' },
+      { type: 'code', value: 'site:example.com' },
+      { type: 'text', value: 'to search a domain and its subdomains' },
     ],
     [
       { type: 'text', value: 'Use' },
@@ -387,9 +404,36 @@
       { type: 'text', value: 'to filter by document type' },
     ],
     [
+      { type: 'text', value: 'Try' },
+      { type: 'code', value: 'type:file "meeting notes"' },
+      { type: 'text', value: 'to find files containing that exact phrase' },
+    ],
+    [
       { type: 'text', value: 'Use' },
       { type: 'code', value: 'language:en' },
       { type: 'text', value: 'to filter results by language' },
+    ],
+    [
+      { type: 'text', value: 'Find documents added in the past week with' },
+      { type: 'code', value: 'added:<7d' },
+    ],
+    [
+      { type: 'text', value: 'Find pages visited at least 10 times with' },
+      { type: 'code', value: 'visits:10..' },
+    ],
+    [
+      { type: 'text', value: 'Find unlabeled documents with' },
+      { type: 'code', value: '-has:label' },
+    ],
+    [
+      { type: 'text', value: 'Add' },
+      { type: 'code', value: 'sort:date' },
+      { type: 'text', value: 'to see the most recently updated documents first' },
+    ],
+    [
+      { type: 'text', value: 'Add' },
+      { type: 'code', value: 'sort:visits' },
+      { type: 'text', value: 'to see the most visited pages first' },
     ],
     [
       { type: 'text', value: 'Press' },
@@ -412,6 +456,12 @@
       { type: 'text', value: 'Press' },
       { type: 'hotkey', action: 'open_query_in_search_engine' },
       { type: 'text', value: 'to open the query in your configured search engine' },
+    ],
+    [
+      {
+        type: 'text',
+        value: 'In search results, choose Actions → Pin search to save a query here',
+      },
     ],
     [
       { type: 'text', value: 'Define aliases in the' },
@@ -438,13 +488,6 @@
     Object.fromEntries(Object.entries(config.hotkeys).map(([key, action]) => [action, key])),
   );
 
-  const chipColors = [
-    { border: 'border-nogon-indigo', bg: 'bg-nogon-indigo/10', text: 'text-nogon-indigo' },
-    { border: 'border-nogon-teal', bg: 'bg-nogon-teal/10', text: 'text-nogon-teal' },
-    { border: 'border-nogon-coral', bg: 'bg-nogon-coral/10', text: 'text-nogon-coral' },
-    { border: 'border-nogon-amber', bg: 'bg-nogon-amber/10', text: 'text-nogon-amber' },
-  ];
-
   const hotkeyActions: Record<
     string,
     (e?: KeyboardEvent, isInputFocus?: boolean) => void | boolean
@@ -464,6 +507,10 @@
   const isSearching = $derived(
     (query.length > 0 && (!isComposing || !compositionStartedOnHome)) || resultsShown,
   );
+
+  $effect(() => {
+    if (isSearching || !recentUnpinnedSearches.length) editingRecents = false;
+  });
 
   let tipWasSearching = false;
   $effect(() => {
@@ -643,11 +690,19 @@
 
   const filterFields = $derived([
     ...new Set([
+      'label',
       ...config.search.facets.map((facet) => facet.queryField),
       ...config.search.fields.filter((field) => field.kind === 'time').map((field) => field.name),
     ]),
   ]);
   const activeQueryFilters = $derived(queryFilters(query, filterFields, config.search));
+  const activeLabels = $derived(
+    new Set(
+      activeQueryFilters
+        .filter((filter) => filter.field === 'label' && !filter.negated)
+        .map((filter) => filter.value),
+    ),
+  );
   const activeFilterChips = $derived(
     activeQueryFilters.map((filter) => {
       const facet = config.search.facets.find((facet) => facet.queryField === filter.field);
@@ -746,18 +801,16 @@
   }
 
   function updateCustomDateFilter(field: 'from' | 'to', value: string) {
-    const from = field === 'from' ? value : dateFrom;
-    const to = field === 'to' ? value : dateTo;
+    const from = field === 'from' ? shiftISODate(value, 0) : dateFrom;
+    const to = field === 'to' ? shiftISODate(value, 0) : dateTo;
     dateFrom = from;
     dateTo = to;
-    const filters: string[] = [];
-    if (shiftISODate(from, 0)) filters.push(`>=${from}`);
-    const exclusiveTo = shiftISODate(to, 1);
-    if (exclusiveTo) filters.push(`<${exclusiveTo}`);
+    if (to && from > to) return;
+    const range = from === to ? from : `${from}..${to}`;
     query = replaceTimeFilters(
       query,
       dateFacetDefinition?.queryField ?? '',
-      filters,
+      range ? [range] : [],
       config.search,
     );
   }
@@ -982,10 +1035,7 @@
       query = queryFromSearchParams(params);
       lastPushedEmpty = !query;
       if (query && connected) sendQuery();
-      if (!query) {
-        autocomplete = '';
-        lastResults = null;
-      }
+      if (!query) lastResults = null;
     });
   }
 
@@ -1007,7 +1057,6 @@
     lastResults = { ...res, documents: res.documents ?? [] };
     searchInProgress = false;
     completedSearchMessage = request.message;
-    autocomplete = res.query_suggestion || '';
     highlightIdx = 0;
     if (!isComposing) resultsShown = true;
   }
@@ -1062,11 +1111,10 @@
   async function deleteAllResults() {
     if (!config.canWrite) return;
     const searchText = removeSortDirectives(query, config.search) || '*';
-    const q = searchText + (getUserId() !== undefined ? ' user_id:' + getUserId() : '');
     const res = await apiFetch('/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query: q }),
+      body: JSON.stringify({ query: searchText, own_only: true }),
     });
     if (!res.ok) {
       const text = await res.text();
@@ -1112,7 +1160,7 @@
   let appliedSnippetDefault = $state(false);
   $effect(() => {
     // Keep excerpts in place while a returning tab verifies the current account.
-    if (preferences.status === 'loading') return;
+    if (preferences.sessionStatus === 'loading') return;
     const expanded = preferences.read('expandSnippets').value;
     if (expanded === appliedSnippetDefault) return;
     appliedSnippetDefault = expanded;
@@ -1314,8 +1362,13 @@
     handleQuerySelection(event);
   }
 
+  function handleQueryCursorChange(event: Event) {
+    const input = event.currentTarget as HTMLInputElement;
+    if (input.selectionStart !== queryCursor && !isComposing) handleQuerySelection(event);
+  }
+
   function selectQuerySuggestion(suggestion: QuerySuggestion) {
-    const applied = applyQuerySuggestion(query, queryCursor, suggestion);
+    const applied = applyQuerySuggestion(query, suggestion);
     query = applied.query;
     queryCursor = applied.cursor;
     querySuggestionIndex = 0;
@@ -1428,6 +1481,12 @@
         e.preventDefault();
         return;
       }
+      if (editingRecents) {
+        e.preventDefault();
+        editingRecents = false;
+        editRecentsButton?.focus();
+        return;
+      }
       if (isSearching) {
         query = '';
         resultsShown = false;
@@ -1439,6 +1498,21 @@
   function clickChip(q: string) {
     query = q;
     inputEl?.focus();
+  }
+
+  async function updateHomeSearch(
+    event: MouseEvent,
+    search: string,
+    action: 'pin' | 'unpin' | 'dismiss',
+  ) {
+    if (action === 'dismiss') dismissSearch(search);
+    else setSearchPinned(search, action === 'pin');
+
+    // Keyboard activation removes the focused button along with its query.
+    if (event.detail === 0) {
+      await tick();
+      (editRecentsButton ?? inputEl)?.focus();
+    }
   }
 
   function loadPinnedSearches() {
@@ -1455,7 +1529,39 @@
 
   $effect(loadPinnedSearches);
 
-  function syncPinnedSearches(event: StorageEvent) {
+  // Remember visits, so opening another result for the same query brings it back.
+  function visitKey(item: HistoryItem) {
+    return JSON.stringify([item.id ?? item.query, item.updated_at]);
+  }
+
+  function loadDismissedSearches() {
+    try {
+      const saved = dismissedKey && localStorage.getItem(dismissedKey);
+      const visits = saved && JSON.parse(saved);
+      dismissed = Array.isArray(visits) ? visits : [];
+    } catch {
+      dismissed = [];
+    }
+  }
+
+  $effect(loadDismissedSearches);
+
+  function dismissSearch(search: string) {
+    const hidden = recentItems.filter(
+      (item) => item.query === search || dismissed.includes(visitKey(item)),
+    );
+    dismissed = hidden.map(visitKey);
+    try {
+      if (dismissedKey) localStorage.setItem(dismissedKey, JSON.stringify(dismissed));
+    } catch {
+      toast.info('Search dismissed for this visit only.');
+    }
+  }
+
+  function syncHomeSearches(event: StorageEvent) {
+    if (event.storageArea === localStorage && (event.key === null || event.key === dismissedKey)) {
+      loadDismissedSearches();
+    }
     if (
       event.storageArea === localStorage &&
       pinPrefix &&
@@ -1510,7 +1616,7 @@
         historyCount = stats.doc_count ?? 0;
         fileCount = stats.file_count ?? 0;
         statsAvailable = true;
-        recentSearches = (stats.recent_searches ?? []).map((s: { query: string }) => s.query);
+        recentItems = stats.recent_searches ?? [];
       }
     } catch (e) {
       console.log('Failed to retrieve stats', e);
@@ -1529,7 +1635,6 @@
     cleanupAnimations();
 
     if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
-      underlineEl?.style.setProperty('transform', 'scaleX(1)');
       return;
     }
 
@@ -1547,13 +1652,6 @@
       ease: 'inOutSine',
       loop: true,
       loopDelay: 10000,
-    });
-
-    addAnimation(underlineEl, {
-      scaleX: [0, 1],
-      duration: 800,
-      ease: 'outCubic',
-      delay: 300,
     });
 
     addAnimation(searchBoxEl, {
@@ -1671,7 +1769,6 @@
       completedSearchMessage = '';
       latestSearchRequest = 0;
       pendingPageRequest = 0;
-      autocomplete = '';
       lastResults = null;
     }
   });
@@ -1693,15 +1790,14 @@
   $effect(() => {
     // Read the query synchronously so each edit restarts the URL debounce.
     const url = buildSearchUrl();
-    if (previewState.skipUrl || previewState.fullscreen) return;
+    if (!config.wsUrl || previewState.skipUrl || previewState.fullscreen) return;
     if (url === window.location.pathname + window.location.search + window.location.hash) return;
     debouncedURLUpdate.schedule();
     return debouncedURLUpdate.cancel;
   });
   $effect.pre(() => {
-    const urlParams = new URLSearchParams(window.location.search);
-    const q = queryFromSearchParams(urlParams);
-    if (q) query = q;
+    const q = new URLSearchParams(window.location.search).get('q') ?? '';
+    query = q;
     lastPushedEmpty = !q;
   });
 
@@ -1744,7 +1840,26 @@
         const choices = visibleTips();
         currentTip = choices[Math.floor(Math.random() * choices.length)];
       }
-      inputEl?.focus();
+      const fallback = document.getElementById('basic-search');
+      const field = fallback?.querySelector<HTMLInputElement>('input[name=q]');
+      const params = new URLSearchParams(window.location.search);
+      params.set('q', field?.value ?? query);
+      query = queryFromSearchParams(params);
+      // Changing the query can switch from the home input to the results input.
+      await tick();
+      if (inputEl) {
+        const keepSelection =
+          field && (field === document.activeElement || field.value !== field.defaultValue);
+        fallback?.remove();
+        inputEl.focus();
+        if (keepSelection && field.selectionStart !== null && field.selectionEnd !== null) {
+          inputEl.setSelectionRange(
+            field.selectionStart,
+            field.selectionEnd,
+            field.selectionDirection ?? 'none',
+          );
+        }
+      }
       connect();
       keyHandler = new KeyHandler(config.hotkeys, hotkeyActions);
       loadHomeStats();
@@ -1761,11 +1876,7 @@
   <title>{query ? `${query} - ${config.title} search` : config.title}</title>
 </svelte:head>
 
-<svelte:window
-  onkeydown={handleKeydown}
-  onpopstate={handlePopState}
-  onstorage={syncPinnedSearches}
-/>
+<svelte:window onkeydown={handleKeydown} onpopstate={handlePopState} onstorage={syncHomeSearches} />
 
 <Dialog.Root bind:open={$showHelp}>
   <Dialog.Content
@@ -1901,7 +2012,7 @@
   {/if}
 {/snippet}
 
-{#snippet homeStatChip(
+{#snippet homeStatLink(
   href: string,
   colorClass: string,
   ariaLabel: string,
@@ -1910,9 +2021,10 @@
   label: string,
   searchQuery: string | null,
 )}
+  {@const formatted = count.toLocaleString()}
   <a
     {href}
-    class="home-stat-pill home-stat-link {colorClass}"
+    class="home-stat group hover:no-underline {colorClass}"
     aria-label={ariaLabel}
     onclick={(event) => {
       if (searchQuery === null) return;
@@ -1920,9 +2032,20 @@
       clickChip(searchQuery);
     }}
   >
-    <Icon class="size-3.5 md:size-4" />
-    <span class="font-outfit text-xl font-extrabold">{count}</span>
-    <span class="font-inter text-text-brand-secondary text-sm">{label}</span>
+    <span
+      class="home-stat-count font-outfit font-bold tracking-tight tabular-nums"
+      style:--characters={formatted.length}
+    >
+      {formatted}
+    </span>
+    <span class="flex items-center gap-1.5">
+      <Icon class="size-3.5" />
+      <span
+        class="font-outfit text-text-brand-secondary text-[0.7rem] font-bold tracking-[0.12em] uppercase underline-offset-4 group-hover:underline"
+      >
+        {label}
+      </span>
+    </span>
   </a>
 {/snippet}
 
@@ -1948,6 +2071,7 @@
           oncompositionend={handleCompositionEnd}
           onfocus={handleQueryFocus}
           onselect={handleQuerySelection}
+          onselectionchange={handleQueryCursorChange}
           onclick={handleQuerySelection}
           onkeydown={handleQueryInputKeydown}
           class="font-inter text-text-brand placeholder:text-text-brand-muted h-full flex-1 border-0 bg-transparent p-0 text-lg font-medium shadow-none focus-visible:ring-0 md:text-2xl"
@@ -2189,6 +2313,7 @@
                                 <Input
                                   type="date"
                                   value={dateFrom}
+                                  max={dateTo || undefined}
                                   oninput={(event) =>
                                     updateCustomDateFilter('from', event.currentTarget.value)}
                                   class="border-border-brand-muted bg-card-surface text-text-brand font-fira focus-visible:border-nogon-indigo h-7 w-auto min-w-0 border-[2px] px-2 text-xs shadow-none focus-visible:ring-0"
@@ -2199,11 +2324,17 @@
                                 <Input
                                   type="date"
                                   value={dateTo}
+                                  min={dateFrom || undefined}
                                   oninput={(event) =>
                                     updateCustomDateFilter('to', event.currentTarget.value)}
                                   class="border-border-brand-muted bg-card-surface text-text-brand font-fira focus-visible:border-nogon-indigo h-7 w-auto min-w-0 border-[2px] px-2 text-xs shadow-none focus-visible:ring-0"
                                 />
                               </div>
+                              {#if dateTo && dateFrom > dateTo}
+                                <p role="alert" class="mt-1 text-xs">
+                                  End date must be on or after the start date.
+                                </p>
+                              {/if}
                             </details>
                           {/snippet}
                           {#if dateFacetDefinition && currentFacets?.date_histogram?.some((b) => b.count > 0)}
@@ -2707,16 +2838,24 @@
                           {/if}
                         </div>
                         {#if state.displayLabel}
+                          {@const label = state.displayLabel}
                           <div
                             class="result-secondary-meta flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1"
                           >
-                            <Badge
-                              variant="secondary"
-                              class="result-label bg-muted-surface/60 text-text-brand-secondary min-h-4 max-w-full border-0 px-1.5 py-0"
-                              title={state.displayLabel}
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              class="result-label bg-muted-surface/60 text-text-brand-secondary hover:text-nogon-indigo aria-pressed:bg-nogon-indigo/15 aria-pressed:text-nogon-indigo h-auto min-h-6 max-w-full cursor-pointer justify-start gap-1 px-1.5 py-0 text-start text-xs hover:underline"
+                              aria-label={`Filter by label ${label}`}
+                              aria-pressed={activeLabels.has(label)}
+                              title={`Filter by label ${label}`}
+                              onclick={() => toggleQueryToken('label', label)}
+                              onkeydown={(event) => {
+                                if (event.key !== 'Escape') event.stopPropagation();
+                              }}
                             >
-                              <Tag class="mr-0.5 size-2.5 shrink-0" />{state.displayLabel}
-                            </Badge>
+                              <Tag class="size-3 shrink-0" /><span class="min-w-0">{label}</span>
+                            </Button>
                           </div>
                         {/if}
                       </div>
@@ -2858,29 +2997,27 @@
   <div
     class="home-shell relative flex flex-1 flex-col items-center gap-5 overflow-y-auto px-4 py-8 md:gap-8 md:px-12 md:py-12"
   >
-    <h1
-      bind:this={heroTitleEl}
-      class="home-title font-outfit bg-clip-text text-5xl leading-none font-black tracking-[8px] text-transparent uppercase select-none md:text-9xl"
-      style="background-image: linear-gradient(90deg, var(--nogon-indigo), var(--nogon-coral), var(--nogon-teal), var(--nogon-indigo)); background-size: 300% 100%; background-position: 0% 50%;"
-    >
-      {config.title}
-    </h1>
+    <div class="flex shrink-0 flex-col items-center gap-2">
+      <h1
+        bind:this={heroTitleEl}
+        class="home-title font-outfit bg-clip-text text-5xl leading-none font-black tracking-[8px] text-transparent uppercase select-none md:text-[5.5rem]"
+        style="background-image: linear-gradient(90deg, var(--nogon-indigo), var(--nogon-coral), var(--nogon-teal), var(--nogon-indigo)); background-size: 300% 100%; background-position: 0% 50%;"
+      >
+        {config.title}
+      </h1>
 
-    {#if config.subtitle}
-      <p class="home-subtitle font-inter text-text-brand-secondary text-center text-sm md:text-lg">
-        {@html config.subtitle}
-      </p>
-    {/if}
-    <div
-      bind:this={underlineEl}
-      class="home-underline h-[3px] w-48"
-      style="background: linear-gradient(90deg, var(--nogon-indigo), var(--nogon-coral), var(--nogon-teal)); transform: scaleX(0); transform-origin: left;"
-    ></div>
-
-    <div class="relative z-40 w-full max-w-[1100px] shrink-0">
+      {#if config.subtitle}
+        <p
+          class="home-subtitle font-inter text-text-brand-secondary text-center text-sm md:text-lg"
+        >
+          {@html config.subtitle}
+        </p>
+      {/if}
+    </div>
+    <div class="relative z-40 my-2 w-full max-w-[1100px] shrink-0">
       <div
         bind:this={searchBoxEl}
-        class="home-search border-brutal-border bg-card-surface flex h-12 w-full items-center gap-3 border-[3px] px-4 md:h-15 md:px-5"
+        class="home-search border-brutal-border bg-card-surface flex h-12 w-full items-center gap-2 border-[3px] px-3 md:h-16 md:gap-3 md:px-5"
       >
         <Search aria-hidden="true" class="text-nogon-indigo size-5 shrink-0 md:size-6" />
         <Input
@@ -2899,10 +3036,19 @@
           oncompositionend={handleCompositionEnd}
           onfocus={handleQueryFocus}
           onselect={handleQuerySelection}
+          onselectionchange={handleQueryCursorChange}
           onclick={handleQuerySelection}
           onkeydown={handleQueryInputKeydown}
-          class="font-inter text-text-brand placeholder:text-text-brand-muted h-full min-w-0 flex-1 border-0 bg-transparent p-0 text-lg font-medium shadow-none focus-visible:ring-0 md:text-2xl"
+          class="peer font-inter text-text-brand placeholder:text-text-brand-muted h-full min-w-0 flex-1 border-0 bg-transparent p-0 text-base font-medium shadow-none focus-visible:ring-0 md:text-2xl"
         />
+        {#if hotkeyByAction.focus_search_input}
+          <Kbd
+            class="bg-muted-surface border-border-brand-muted font-fira text-text-brand-muted hidden border px-2 py-1 text-xs peer-focus:hidden md:inline-flex"
+            title="Focus search input"
+          >
+            {hotkeyByAction.focus_search_input}
+          </Kbd>
+        {/if}
         <Tooltip.Provider delayDuration={0}>
           <Tooltip.Root>
             <Tooltip.Trigger>
@@ -2965,54 +3111,115 @@
       {/each}
     </div>
 
-    {#snippet homeSearches(searches: string[], pinned: boolean)}
-      {#if searches.length > 0}
-        {@const title = pinned ? 'Pinned searches' : 'Recent searches'}
-        {@const titleId = pinned ? 'pinned-searches-title' : 'recent-searches-title'}
-        {@const Icon = pinned ? Pin : History}
-        {@const PinAction = pinned ? PinOff : Pin}
-        <section
-          class="home-recents flex w-full max-w-[900px] shrink-0 flex-col gap-2"
-          aria-labelledby={titleId}
-        >
-          <h2
-            id={titleId}
-            class="font-inter text-text-brand-secondary flex items-center gap-2 text-sm font-semibold"
-          >
-            <Icon class="text-nogon-indigo size-4" />
-            {title}
-          </h2>
-          <div class="flex flex-wrap items-center justify-center gap-2">
-            {#each searches as search, i (search)}
-              {@const chip = chipColors[i % chipColors.length]}
-              <div
-                class="flex max-w-full min-w-0 items-stretch border-[2px] shadow-[2px_2px_0_var(--brutal-shadow)] {chip.border} {chip.bg}"
+    {#snippet homeQuery(search: string, classes: string)}
+      {@const field = config.search.fields.find(({ name }) => search.startsWith(name + ':'))}
+      <button
+        type="button"
+        class="flex min-h-8 min-w-0 cursor-pointer items-center text-left text-sm pointer-coarse:min-h-11 pointer-coarse:min-w-11 {classes}"
+        aria-label={search}
+        title={search}
+        onclick={() => clickChip(search)}
+      >
+        <span class="truncate">
+          {#if field}
+            <span class="font-fira font-semibold">{field.name}:</span>{search.slice(
+              field.name.length + 1,
+            )}
+          {:else}
+            {search}
+          {/if}
+        </span>
+      </button>
+    {/snippet}
+
+    {#if pinnedSearches.length}
+      <section
+        class="home-pinned flex w-full max-w-[900px] shrink-0 flex-col gap-2 sm:flex-row sm:items-center sm:gap-4"
+        aria-labelledby="pinned-searches-title"
+      >
+        <h2 id="pinned-searches-title" class="shrink-0 text-sm font-bold">Pinned searches</h2>
+        <div class="flex min-w-0 flex-wrap gap-3">
+          {#each pinnedSearches as search (search)}
+            <div
+              class="border-nogon-indigo bg-nogon-indigo/10 flex max-w-full min-w-0 border-2 shadow-[2px_2px_0_var(--nogon-indigo)]"
+            >
+              <button
+                type="button"
+                aria-label={`Unpin search: ${search}`}
+                title="Unpin search"
+                class="hover:bg-nogon-indigo/15 flex w-8 shrink-0 cursor-pointer items-center justify-center pointer-coarse:w-11"
+                onclick={(event) => updateHomeSearch(event, search, 'unpin')}
               >
+                <Pin class="size-3.5" />
+              </button>
+              {@render homeQuery(search, 'max-w-80 pr-3 font-semibold hover:underline')}
+            </div>
+          {/each}
+        </div>
+      </section>
+    {/if}
+
+    {#if recentUnpinnedSearches.length}
+      <section
+        class="home-recents flex w-full max-w-[900px] shrink-0 flex-col gap-1"
+        aria-labelledby="recent-searches-title"
+      >
+        <div class="flex flex-wrap items-center gap-2 text-sm sm:gap-3">
+          <h2 id="recent-searches-title" class="flex items-center gap-2 font-bold">
+            <History class="text-nogon-teal size-4" />
+            Recent searches
+          </h2>
+          <button
+            bind:this={editRecentsButton}
+            type="button"
+            class="text-text-brand-muted hover:text-text-brand flex min-h-8 min-w-11 cursor-pointer items-center justify-center gap-1 text-xs font-medium hover:underline pointer-coarse:min-h-11"
+            aria-expanded={editingRecents}
+            aria-controls="recent-search-list"
+            onclick={() => (editingRecents = !editingRecents)}
+          >
+            {#if editingRecents}
+              <Check class="hidden size-3 sm:block" /> Done
+            {:else}
+              <Pencil class="hidden size-3 sm:block" /> Edit
+            {/if}
+          </button>
+        </div>
+        <div
+          id="recent-search-list"
+          class={editingRecents
+            ? 'grid gap-x-7 sm:grid-cols-2'
+            : 'home-shortcuts flex flex-wrap gap-x-4 gap-y-1'}
+        >
+          {#each recentUnpinnedSearches as search (search)}
+            {#if editingRecents}
+              <div class="border-border-brand-muted flex min-h-9 min-w-0 items-stretch border-b">
+                {@render homeQuery(search, 'flex-1 pr-2 font-medium hover:underline')}
                 <button
                   type="button"
-                  class="font-inter max-w-80 min-w-0 cursor-pointer truncate px-3 py-1.5 text-left text-sm font-semibold transition-colors hover:bg-black/5 dark:hover:bg-white/5 {chip.text}"
-                  title={search}
-                  onclick={() => clickChip(search)}
+                  aria-label={`Pin search: ${search}`}
+                  title="Pin search"
+                  class="text-text-brand-secondary hover:text-nogon-indigo hover:bg-nogon-indigo/10 flex w-8 shrink-0 cursor-pointer items-center justify-center pointer-coarse:w-11"
+                  onclick={(event) => updateHomeSearch(event, search, 'pin')}
                 >
-                  {search}
+                  <Pin class="size-3.5" />
                 </button>
                 <button
                   type="button"
-                  aria-label={`${pinned ? 'Unpin' : 'Pin'} search: ${search}`}
-                  title={pinned ? 'Unpin search' : 'Pin search'}
-                  class="flex w-8 shrink-0 cursor-pointer items-center justify-center border-l border-current/30 hover:bg-black/5 dark:hover:bg-white/5 {chip.text}"
-                  onclick={() => setSearchPinned(search, !pinned)}
+                  aria-label={`Dismiss recent search: ${search}`}
+                  title="Dismiss from home"
+                  class="text-text-brand-secondary hover:text-nogon-rose hover:bg-nogon-rose/10 flex w-8 shrink-0 cursor-pointer items-center justify-center pointer-coarse:w-11"
+                  onclick={(event) => updateHomeSearch(event, search, 'dismiss')}
                 >
-                  <PinAction class="size-3.5" />
+                  <X class="size-4" />
                 </button>
               </div>
-            {/each}
-          </div>
-        </section>
-      {/if}
-    {/snippet}
-    {@render homeSearches(pinnedSearches, true)}
-    {@render homeSearches(recentUnpinnedSearches, false)}
+            {:else}
+              {@render homeQuery(search, 'max-w-80 justify-center px-0.5 font-medium')}
+            {/if}
+          {/each}
+        </div>
+      </section>
+    {/if}
 
     <HomeChat />
 
@@ -3097,67 +3304,70 @@
           </a>
         </div>
       </section>
+    {:else}
+      <div
+        class="border-border-brand-muted divide-border-brand-muted grid w-full max-w-[900px] shrink-0 grid-cols-2 gap-y-4 border-t pt-4 md:flex md:justify-center md:divide-x md:pt-5"
+        aria-live="polite"
+        aria-busy={!statsLoaded}
+      >
+        {#if !statsLoaded}
+          {#each Array(!config.public || config.canWrite ? 3 : 1) as _}
+            <div class="home-stat" aria-hidden="true">
+              <span class="bg-muted-surface h-7 w-16 md:h-8"></span>
+              <span class="bg-muted-surface h-3 w-12"></span>
+            </div>
+          {/each}
+        {:else if statsAvailable}
+          {@render homeStatLink(
+            `${resolve('/')}?q=*`,
+            'text-nogon-indigo',
+            'Browse all indexed pages',
+            History,
+            displayHistoryCount,
+            'pages',
+            '*',
+          )}
+          {#if fileCount > 0}
+            {@render homeStatLink(
+              `${resolve('/')}?q=type:file`,
+              'text-nogon-amber',
+              'Browse all indexed files',
+              FileText,
+              displayFileCount,
+              'files',
+              'type:file',
+            )}
+          {/if}
+          {#if !config.public || config.canWrite}
+            {@render homeStatLink(
+              `${resolve('/rules')}#indexing-rules`,
+              'text-nogon-teal',
+              'Open indexing rules',
+              Shield,
+              displayRulesCount,
+              'rules',
+              null,
+            )}
+            {@render homeStatLink(
+              `${resolve('/rules')}#search-aliases`,
+              'text-nogon-coral',
+              'Open search aliases',
+              Link2,
+              displayAliasesCount,
+              'aliases',
+              null,
+            )}
+          {/if}
+        {:else}
+          <p
+            class="font-inter text-text-brand-muted col-span-full text-center text-sm"
+            role="status"
+          >
+            Statistics unavailable
+          </p>
+        {/if}
+      </div>
     {/if}
-    <div
-      bind:this={statsRowEl}
-      class="home-stats flex shrink-0 flex-col items-center gap-3 md:flex-row md:gap-4"
-      class:hidden={statsLoaded && statsAvailable && historyCount === 0 && config.canWrite}
-      aria-live="polite"
-      aria-busy={!statsLoaded}
-    >
-      {#if !statsLoaded}
-        {#each Array(!config.public || config.canWrite ? 3 : 1) as _}
-          <div class="home-stat-pill" aria-hidden="true">
-            <span class="bg-muted-surface size-4"></span>
-            <span class="bg-muted-surface h-5 w-10"></span>
-            <span class="bg-muted-surface h-3 w-12"></span>
-          </div>
-        {/each}
-      {:else if statsAvailable}
-        {@render homeStatChip(
-          `${resolve('/')}?q=*`,
-          'text-nogon-indigo',
-          'Browse all indexed pages',
-          History,
-          displayHistoryCount,
-          'pages',
-          '*',
-        )}
-        {#if fileCount > 0}
-          {@render homeStatChip(
-            `${resolve('/')}?q=type:file`,
-            'text-nogon-amber',
-            'Browse all indexed files',
-            FileText,
-            displayFileCount,
-            'files',
-            'type:file',
-          )}
-        {/if}
-        {#if !config.public || config.canWrite}
-          {@render homeStatChip(
-            `${resolve('/rules')}#indexing-rules`,
-            'text-nogon-teal',
-            'Open indexing rules',
-            Shield,
-            displayRulesCount,
-            'rules',
-            null,
-          )}
-          {@render homeStatChip(
-            `${resolve('/rules')}#search-aliases`,
-            'text-nogon-coral',
-            'Open search aliases',
-            Link2,
-            displayAliasesCount,
-            'aliases',
-            null,
-          )}
-        {/if}
-      {:else}
-        <p class="font-inter text-text-brand-muted text-sm" role="status">Statistics unavailable</p>
-      {/if}
-    </div>
   </div>
 {/if}
 
@@ -3179,12 +3389,6 @@
       4px 4px 0 var(--nogon-indigo);
   }
 
-  .home-title,
-  .home-subtitle,
-  .home-underline {
-    flex-shrink: 0;
-  }
-
   @media (min-width: 48rem) and (max-height: 48rem) {
     .home-shell {
       gap: clamp(0.75rem, 2vh, 1.25rem);
@@ -3193,7 +3397,7 @@
     }
 
     .home-title {
-      font-size: clamp(3.5rem, 14vh, 6rem);
+      font-size: clamp(3.5rem, 10vh, 5.5rem);
     }
   }
 
@@ -3213,32 +3417,58 @@
     }
   }
 
-  .home-stat-pill {
-    position: relative;
+  .home-pinned > div {
+    color: color-mix(in srgb, var(--nogon-indigo) 55%, var(--text-primary-brand));
+  }
+
+  .home-recents .font-fira {
+    color: var(--nogon-teal);
+  }
+
+  .home-shortcuts button > span {
+    --highlight: color-mix(in srgb, var(--nogon-teal) 23%, transparent);
+    padding: 0 0.1rem;
+    background: linear-gradient(to top, var(--highlight) 0.3rem, transparent 0.3rem);
+  }
+
+  .home-shortcuts button:is(:hover, :focus-visible) > span {
+    background: var(--highlight);
+    box-shadow: 0 2px var(--nogon-teal);
+  }
+
+  .home-stat {
+    container-type: inline-size;
     display: flex;
+    flex-direction: column;
     align-items: center;
-    gap: 0.5rem;
-    overflow: hidden;
-    border: 2px solid var(--border-muted-brand);
-    background:
-      linear-gradient(90deg, color-mix(in srgb, currentColor 8%, transparent), transparent 52%),
-      var(--card-surface);
-    padding: 0.5rem 0.875rem;
-    box-shadow: 2px 2px 0 var(--brutal-shadow);
+    gap: 0.375rem;
   }
 
-  .home-stat-link {
-    cursor: pointer;
-    text-decoration: none;
-    transition:
-      box-shadow 150ms ease,
-      transform 150ms ease;
+  .home-stat:first-child:nth-last-child(odd) {
+    grid-column: 1 / -1;
   }
 
-  .home-stat-link:hover {
-    text-decoration: none;
-    transform: translate(1px, 1px);
-    box-shadow: 1px 1px 0 var(--brutal-shadow);
+  .home-stat-count {
+    --count-height: 1.875rem;
+    color: color-mix(in srgb, currentColor 67%, var(--text-primary-brand));
+    /* Fit long counts in their column without moving the label as the count animates. */
+    font-size: clamp(0.9rem, 170cqi / var(--characters), var(--count-height) * 0.9);
+    line-height: var(--count-height);
+  }
+
+  :global(.dark) .home-stat-count {
+    color: inherit;
+  }
+
+  @media (min-width: 48rem) {
+    .home-stat {
+      flex: 1;
+      max-width: 11.5rem;
+    }
+
+    .home-stat-count {
+      --count-height: 2.25rem;
+    }
   }
 
   .empty-index-action {
@@ -3259,17 +3489,6 @@
     text-decoration: none;
     transform: translate(1px, 1px);
     box-shadow: 2px 2px 0 var(--brutal-shadow);
-  }
-
-  .home-stat-pill::before {
-    position: absolute;
-    top: 0;
-    bottom: 0;
-    left: 0;
-    width: 3px;
-    content: '';
-    background: currentColor;
-    opacity: 0.65;
   }
 
   .split-resize-handle {
@@ -3416,15 +3635,6 @@
       0 1px 0 color-mix(in srgb, white 10%, transparent) inset,
       0 0 0 1px color-mix(in srgb, white 3%, transparent),
       3px 3px 0 color-mix(in srgb, var(--nogon-indigo) 16%, var(--brutal-shadow));
-  }
-
-  :global(.dark) .home-stat-pill {
-    background:
-      linear-gradient(90deg, color-mix(in srgb, currentColor 11%, transparent), transparent 54%),
-      var(--card-surface);
-    box-shadow:
-      0 1px 0 color-mix(in srgb, white 8%, transparent) inset,
-      2px 2px 0 color-mix(in srgb, white 4%, var(--brutal-shadow));
   }
 
   :global(.dark) .results-toolbar {

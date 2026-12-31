@@ -39,9 +39,11 @@
     ExternalLink,
     Download,
     Info,
+    ImageOff,
     Video,
   } from '@lucide/svelte';
   import { untrack } from 'svelte';
+  import { SvelteSet } from 'svelte/reactivity';
 
   interface Props {
     url: string;
@@ -97,6 +99,125 @@
 
   let showEmbeddedVideos = $state(false);
   const preferences = getPreferences();
+  const pendingImages = new SvelteSet<() => void>();
+  const allowImages = $derived(preferences.confirmedValue('blockRemotePreviewImages') === false);
+  let thumbnailAllowed = $state(false);
+  const thumbnailBlocked = $derived(
+    !allowImages &&
+      !thumbnailAllowed &&
+      templateData?.thumbnail &&
+      !/^data:image\//i.test(templateData.thumbnail),
+  );
+  let blockedImageTemplate: HTMLTemplateElement;
+
+  function imageButton(description: string | null) {
+    const button = blockedImageTemplate.content.firstElementChild!.cloneNode(
+      true,
+    ) as HTMLButtonElement;
+    button.querySelector('[data-image-description]')!.textContent = description;
+    return button;
+  }
+
+  // Put the load button outside a surrounding link. Keep any linked content on
+  // either side in place, and restore the image with its original link on click.
+  function isolateImageLink(image: Element) {
+    const link = image.closest('a');
+    if (!link) return image;
+    const range = image.ownerDocument.createRange();
+    for (const side of ['before', 'after'] as const) {
+      range.selectNodeContents(link);
+      if (side === 'before') range.setEndBefore(image);
+      else range.setStartAfter(image);
+      const part = range.extractContents();
+      if (!part.hasChildNodes()) continue;
+      if (!part.childElementCount && !part.textContent?.trim()) {
+        link[side](part);
+        continue;
+      }
+      const sibling = link.cloneNode(false) as HTMLAnchorElement;
+      sibling.removeAttribute('id');
+      sibling.append(part);
+      link[side](sibling);
+    }
+    return link;
+  }
+
+  function renderSavedContent(container: HTMLElement, html: string) {
+    // All sources stay inert until their own image or the whole preview is allowed.
+    const template = document.createElement('template');
+    template.innerHTML = html;
+    const pending = new Set<() => void>();
+    function defer(restore: () => void, button?: HTMLButtonElement) {
+      const load = () => {
+        if (!pendingImages.delete(load)) return;
+        pending.delete(load);
+        restore();
+      };
+      pending.add(load);
+      pendingImages.add(load);
+      button?.addEventListener('click', load, { once: true });
+    }
+
+    if (!allowImages) {
+      const sources = new Map<Element, (() => void)[]>();
+      // Only a picture with one fallback image represents a single image choice.
+      const pictures = new Set<Element>(
+        Array.from(template.content.querySelectorAll('picture')).filter(
+          (picture) => picture.querySelectorAll('img').length === 1,
+        ),
+      );
+      for (const element of template.content.querySelectorAll('img, source, video[poster]')) {
+        for (const name of ['src', 'srcset', 'poster']) {
+          const value = element.getAttribute(name);
+          if (!value || (name !== 'srcset' && /^data:image\//i.test(value.trim()))) continue;
+          element.removeAttribute(name);
+          if (name === 'poster') {
+            const button = imageButton(null);
+            (element.closest('a') ?? element).before(button);
+            defer(() => {
+              element.setAttribute(name, value);
+              button.remove();
+            }, button);
+          } else {
+            const parent = element.parentElement;
+            const owner = parent && pictures.has(parent) ? parent : element;
+            const attrs = sources.get(owner) ?? [];
+            attrs.push(() => element.setAttribute(name, value));
+            sources.set(owner, attrs);
+          }
+        }
+      }
+      for (const [owner, attrs] of sources) {
+        const image = owner.matches('img') ? owner : owner.querySelector('img');
+        const restore = () => attrs.forEach((setAttribute) => setAttribute());
+        if (
+          !owner.matches('img, picture') ||
+          image?.getAttribute('src')?.trim() ||
+          image?.getAttribute('srcset')?.trim()
+        ) {
+          defer(restore);
+          continue;
+        }
+        const target = isolateImageLink(owner);
+        const button = imageButton(image?.getAttribute('alt') ?? null);
+        target.replaceWith(button);
+        defer(() => {
+          restore();
+          button.replaceWith(target);
+        }, button);
+      }
+    }
+    container.replaceChildren(template.content);
+    return () => {
+      for (const load of pending) pendingImages.delete(load);
+    };
+  }
+
+  function loadRemoteImages() {
+    for (const load of pendingImages) load();
+    if (thumbnailBlocked) thumbnailAllowed = true;
+  }
+
   const detailsSaveId = $props.id();
   const expandDetails = preferences.observeValue('expandDocumentDetails');
   const showDocumentDetails = $derived(expandDetails() === true);
@@ -267,6 +388,7 @@
     codeData = null;
     documentDetails = null;
     showEmbeddedVideos = false;
+    thumbnailAllowed = false;
     showVersions = false;
     // Discard version history requests belonging to the previous preview.
     versionsRequestId++;
@@ -366,6 +488,29 @@
     if (showVersions && !versionsLoaded) void loadVersions();
   }
 </script>
+
+{#snippet imagePlaceholder(description: string, load?: () => void)}
+  <button
+    type="button"
+    onclick={load}
+    class="not-prose bg-nogon-coral/15 dark:text-nogon-coral hover:bg-nogon-coral/25 inline-flex max-w-full cursor-pointer items-center gap-2 rounded border-2 border-dashed border-current px-3 py-2 text-left align-middle text-orange-700 focus-visible:outline-2 focus-visible:outline-offset-2"
+  >
+    <ImageOff aria-hidden="true" class="size-6 shrink-0" />
+    <span class="font-inter min-w-0 text-sm leading-snug [overflow-wrap:anywhere]">
+      <span class="text-text-brand block font-bold">Remote image blocked</span>
+      <span data-image-description class="text-text-brand-secondary block empty:hidden">
+        {description}
+      </span>
+      <span class="block text-xs font-semibold underline underline-offset-2">Load image</span>
+    </span>
+  </button>
+{/snippet}
+
+<template bind:this={blockedImageTemplate}>{@render imagePlaceholder('')}</template>
+
+{#snippet renderSavedHTML(html: string)}
+  <div class="contents" {@attach (container) => renderSavedContent(container, html)}></div>
+{/snippet}
 
 <div
   class="preview-panel border-border-brand bg-card-surface flex flex-1 flex-col overflow-hidden {fullscreen
@@ -911,14 +1056,21 @@
               {/each}
             </div>
           {/if}
+          {#if pendingImages.size || thumbnailBlocked}
+            <Button variant="outline" onclick={loadRemoteImages}>Load remote images</Button>
+          {/if}
           {#if template === 'video' && templateData}
-            <VideoPreview data={templateData} />
+            <VideoPreview data={templateData} showThumbnail={!thumbnailBlocked}>
+              {#snippet blockedImage(description: string)}
+                {@render imagePlaceholder(description, () => (thumbnailAllowed = true))}
+              {/snippet}
+            </VideoPreview>
           {:else if template === 'issue' && issueData}
-            <IssuePreview data={issueData} />
+            <IssuePreview data={issueData} {renderSavedHTML} />
           {:else if template === 'code' && codeData}
             <CodePreview data={codeData} documentKey={documentId || url} />
           {:else}
-            {@html content}
+            {@render renderSavedHTML(content)}
           {/if}
           {#if meta?.jsonld}
             <details class="not-prose border-border-brand-muted mt-6 border-t pt-3">

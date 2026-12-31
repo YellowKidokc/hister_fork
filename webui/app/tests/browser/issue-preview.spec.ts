@@ -88,6 +88,57 @@ test('empty issue and missing attribution remain readable', async ({ page }) => 
   await expect(article).not.toContainText('undefined');
 });
 
+test('issue descriptions and comments show each blocked image in place', async ({ page }) => {
+  const requests: string[] = [];
+  await page.route('https://images.example/**', (route) => {
+    requests.push(route.request().url());
+    return route.fulfill({ status: 204 });
+  });
+  await page.route('**/api/preview?**', (route) =>
+    route.fulfill({
+      json: {
+        template: 'issue',
+        content: JSON.stringify({
+          ...issue,
+          body: { bodyHTML: '<img alt="Bug diagram" src="https://images.example/diagram">' },
+          comments: [
+            {
+              author: 'bob',
+              bodyHTML: '<img alt="Proposed fix" src="https://images.example/fix">',
+            },
+            {
+              author: 'carol',
+              bodyHTML: '<img alt="Proposed fix" src="https://images.example/fix">',
+            },
+          ],
+        }),
+      },
+    }),
+  );
+  await page.goto(previewPath(issueURL));
+  const body = page.getByRole('region', { name: 'Description' });
+  const comment = page.getByRole('article', { name: 'Comment by bob' });
+  for (const [section, description] of [
+    [body, 'Bug diagram'],
+    [comment, 'Proposed fix'],
+  ] as const) {
+    await expect(section.getByText('Remote image blocked', { exact: true })).toBeVisible();
+    await expect(section.getByText(description, { exact: true })).toBeVisible();
+  }
+  expect(requests).toEqual([]);
+  await comment.getByRole('button', { name: /Load image/i }).click();
+  await expect.poll(() => requests).toEqual(['https://images.example/fix']);
+  await expect(
+    page
+      .getByRole('article', { name: 'Comment by carol' })
+      .getByRole('button', { name: /Load image/i }),
+  ).toBeVisible();
+  await expect(body.getByText('Remote image blocked')).toBeVisible();
+  await page.getByRole('button', { name: 'Load remote images' }).click();
+  await expect.poll(() => requests).toContain('https://images.example/diagram');
+  await expect(page.getByRole('button', { name: /Load image/i })).toHaveCount(0);
+});
+
 test('malformed issue data offers retry instead of rendering JSON as HTML', async ({ page }) => {
   for (const content of ['{"bodyHTML":"<img src=x>"', '{"title":"Bad","comments":{}}']) {
     await page.route('**/api/preview?**', (route) =>

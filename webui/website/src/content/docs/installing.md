@@ -5,13 +5,27 @@ title: 'Installing Nogon'
 description: 'Install a release binary, build from source, or run Nogon with Docker, Nix, or Proxmox VE.'
 ---
 
-The `nogon` program contains both the search server and the terminal client. For the fastest local setup, download a prebuilt binary and continue with the [quickstart guide](quickstart).
+The `nogon` program contains both the search server and the terminal client. If you only use the web interface on someone else's Nogon server, you can open it in your browser without installing anything.
+
+## Choose an installation method
+
+<nav aria-labelledby="choose-an-installation-method">
+
+- [Prebuilt binary](#prebuilt-binary) for the quickest local setup on Linux, macOS, or Windows.
+- [Homebrew](#homebrew) to install and update Nogon with `brew`.
+- [Docker](#docker) to run Nogon in a container.
+- [Nix](#nix) to run Nogon with Nix or manage it as a service.
+- [Proxmox VE](#proxmox-ve) to create an LXC container using the community installer.
+- [Systemd](#systemd) to set up a Linux system service manually.
+- [Build from source](#building-from-source) to compile Nogon yourself.
+
+</nav>
+
+After installation, follow the [quickstart guide](quickstart) to connect your browser and find your first page.
 
 New releases provide Nogon binaries. Older downloads and package listings may
 still use the Hister name. If your installation provides `hister`, use that
 command in place of `nogon` in these guides.
-
-If someone else already operates the Nogon server you use and you only search through the web interface, you do not need to install this program.
 
 ## Prebuilt binary
 
@@ -284,10 +298,16 @@ services.nogon = {
 The NixOS module uses a hardened systemd service. The Linux Home Manager module uses a systemd user service, while the Darwin modules use a launchd agent. Use `environmentFile` for secrets on supported Linux services instead of placing them in the world readable Nix store.
 
 Existing `services.hister` settings and `hister` module imports still work.
-Both option names configure the same service; conflicting values produce a Nix
-configuration error. Linux retains `hister.service`, with `nogon.service` as an
-alias. Darwin retains the existing launchd agent name. Keep your current data
-paths and environment files when upgrading.
+Both option names configure the same service. Conflicting values produce a Nix
+configuration error.
+
+On NixOS, when nixpkgs switches to `nogon.service`, move any custom
+`systemd.services.hister` overrides to `systemd.services.nogon`.
+`hister.service` becomes an alias. With `system.stateVersion` below `27.11`,
+the default account and data directory stay `hister` and `/var/lib/hister`.
+If your environment file overrides the module's data directory, port, or
+config path, use `NOGON_DATA_DIR`, `NOGON_PORT`, or `NOGON_CONFIG` for those
+overrides.
 
 To install only the package without enabling a service:
 

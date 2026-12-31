@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"html/template"
 	"io"
 	iofs "io/fs"
 	"mime"
@@ -35,10 +37,12 @@ import (
 	"github.com/asciimoo/nogon/server/indexer/querybuilder"
 	"github.com/asciimoo/nogon/server/indexer/searchschema"
 	"github.com/asciimoo/nogon/server/model"
+	"github.com/asciimoo/nogon/server/sanitizer"
 	"github.com/asciimoo/nogon/server/timeline"
 	"github.com/asciimoo/nogon/server/types"
 	"github.com/asciimoo/nogon/server/vectorstore"
 
+	"github.com/PuerkitoBio/goquery"
 	"github.com/gorilla/websocket"
 	"github.com/rs/zerolog/log"
 	"github.com/sergi/go-diff/diffmatchpatch"
@@ -60,12 +64,6 @@ const (
 	webUIAssetCacheControl          = "public, max-age=3600"
 	webUIImmutableAssetCacheControl = "public, max-age=31536000, immutable"
 )
-
-var ws = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool {
-		return true
-	},
-}
 
 func registerEndpoints(cfg *config.Config, idx *indexer.Indexer, overrides ...config.Override) http.Handler {
 	return newConfigReloader(cfg, overrides).registerEndpoints(idx)
@@ -105,10 +103,16 @@ func (reloader *configReloader) registerEndpoints(idx *indexer.Indexer) http.Han
 	if cfg.App.Profiler {
 		registerDebugEndpoints(mux, cfg, idx, reloader)
 	}
-	// SPA catch-all: serve index.html for any path not matched above
 	mux.HandleFunc("GET /static/", createHandler(cfg, idx, serveStatic, reloader))
 	mux.HandleFunc("GET /favicon.ico", createHandler(cfg, idx, serveFavicon, reloader))
 	mux.HandleFunc("GET /opensearch.xml", createHandler(cfg, idx, serveOpensearch, reloader))
+	stylesheets := appStylesheets(staticTextFiles["index.html"])
+	mux.HandleFunc("GET /basic", createHandler(cfg, idx, func(c *webContext) {
+		serveBasicSearch(c, stylesheets)
+	}, reloader))
+	login := func(c *webContext) { serveBasicLogin(c, stylesheets) }
+	mux.HandleFunc("GET /basic/login", createHandler(cfg, idx, login, reloader))
+	mux.HandleFunc("POST /basic/login", createHandler(cfg, idx, withRequestBodyLimit(withCSRF(login), nil), reloader))
 	mux.HandleFunc("GET /", createHandler(cfg, idx, serveSPA, reloader))
 	// If base_url contains a path prefix, require it for application routes.
 	appHandler := withExtensionCORS(http.Handler(mux))
@@ -201,6 +205,30 @@ func serveIndex(c *webContext) {
 		serve500(c)
 		return
 	}
+	if c.Request.URL.Path == "/" {
+		params := c.Request.URL.Query()
+		form := newBasicSearchForm(c, params)
+		var resultsURL string
+		var fragment bytes.Buffer
+		if strings.TrimSpace(form.Query) != "" {
+			resultsURL = basicSearchURL(c.Config.BasePathPrefix(), params)
+			if err := basicSearchPage.ExecuteTemplate(&fragment, "refresh", resultsURL); err != nil {
+				serve500(c)
+				return
+			}
+			content = bytes.Replace(content, []byte("<!--nogon-basic-redirect-->"), fragment.Bytes(), 1)
+			fragment.Reset()
+		}
+		page := struct {
+			basicSearchForm
+			ResultsURL string
+		}{form, resultsURL}
+		if err := basicSearchPage.ExecuteTemplate(&fragment, "home", page); err != nil {
+			serve500(c)
+			return
+		}
+		content = bytes.Replace(content, []byte("<!--nogon-basic-search-->"), fragment.Bytes(), 1)
+	}
 	c.Response.Header().Set("Content-Type", "text/html; charset=utf-8")
 	c.Response.Header().Set("Content-Security-Policy", fmt.Sprintf("script-src 'strict-dynamic' 'nonce-%s'", c.nonce))
 	if _, err := c.Response.Write(bytes.ReplaceAll(content, []byte("<script>"), fmt.Appendf(nil, `<script nonce="%s">`, c.nonce))); err != nil {
@@ -264,44 +292,53 @@ func serveSPA(c *webContext) {
 		return
 	}
 
-	// redirect to configured search engine if the query starts or ends with "!!"
+	if path != "" {
+		serveIndex(c)
+		return
+	}
 	q := c.Request.URL.Query().Get("q")
-	if strings.HasPrefix(q, "!!") || strings.HasSuffix(q, "!!") {
-		if strings.HasPrefix(q, "!!") {
-			q = q[2:]
-		} else if strings.HasSuffix(q, "!!") {
-			q = q[:len(q)-2]
-		}
-		c.Redirect(strings.Replace(c.Config.App.SearchURL, "{query}", strings.TrimSpace(q), 1))
+	if redirectBangSearch(c, q) {
 		return
 	}
 
-	// redirect to configured search engine if query string exists but we have no matching results
-	if q != "" && c.Config.App.RedirectOnNoResults {
-		res, err := searchIndex(c.Indexer, &indexer.Query{Text: q}, c.effectiveRules(), c.UserID)
+	if strings.TrimSpace(q) != "" && c.Config.App.RedirectOnNoResults && (c.Config.App.Public || c.Authenticated) {
+		res, err := searchIndex(c.Indexer, &indexer.Query{Text: q, Limit: 1}, c.effectiveRules(), c.UserID)
 		if errors.Is(err, querybuilder.ErrInvalidQuery) {
 			// Let the app display the diagnostic and keep the query editable.
 			serveIndex(c)
 			return
 		}
-		if err != nil {
-			res = &indexer.Results{}
-		}
-		hr, err := model.GetURLsByQuery(c.UserID, q)
-		if err == nil && len(hr) > 0 {
-			res.History = hr
+		if err == nil && len(res.Documents) == 0 && historyEnabled(c) {
+			res.History, err = model.GetURLsByQuery(c.UserID, q)
 		}
 		if err != nil {
 			serve500(c)
 			return
 		}
-		if len(res.Documents) == 0 && len(hr) == 0 {
-			c.Redirect(strings.Replace(c.Config.App.SearchURL, "{query}", q, 1))
+		if len(res.Documents) == 0 && len(res.History) == 0 {
+			redirectExternalSearch(c, q)
 			return
 		}
 	}
 	// Otherwise serve index.html for client-side routing
 	serveIndex(c)
+}
+
+func redirectBangSearch(c *webContext, q string) bool {
+	text, ok := strings.CutPrefix(q, "!!")
+	if !ok {
+		text, ok = strings.CutSuffix(q, "!!")
+	}
+	if ok {
+		redirectExternalSearch(c, strings.TrimSpace(text))
+	}
+	return ok
+}
+
+func redirectExternalSearch(c *webContext, q string) {
+	// {query} can be in either a query parameter or a path segment.
+	escaped := strings.ReplaceAll(url.QueryEscape(q), "+", "%20")
+	c.Redirect(strings.Replace(c.Config.App.SearchURL, "{query}", escaped, 1))
 }
 
 func serveLogin(c *webContext) {
@@ -321,22 +358,9 @@ func serveLogin(c *webContext) {
 		http.Error(c.Response, "invalid credentials", http.StatusUnauthorized)
 		return
 	}
-	session, err := sessionStore.Get(c.Request, storeName)
-	if err != nil {
-		serve500(c)
-		return
+	if saveLoginSession(c, user) {
+		c.JSON(map[string]string{"username": user.Username})
 	}
-	if err := sessionStore.Rotate(session); err != nil {
-		serve500(c)
-		return
-	}
-	sessionStore.authenticateUser(session, user)
-	recordConfigurationLogin(c, session, "password")
-	if err := session.Save(c.Request, c.Response); err != nil {
-		serve500(c)
-		return
-	}
-	c.JSON(map[string]string{"username": user.Username})
 }
 
 func serveTokenLogin(c *webContext) {
@@ -346,26 +370,42 @@ func serveTokenLogin(c *webContext) {
 	if !decodeRequestJSON(c, &req) {
 		return
 	}
-	if c.Config.App.AccessToken == "" || req.Token != c.Config.App.AccessToken {
+	if !validLoginToken(c.Config, req.Token) {
 		http.Error(c.Response, "invalid token", http.StatusUnauthorized)
 		return
 	}
+	if saveLoginSession(c, nil) {
+		c.JSON(map[string]string{"status": "ok"})
+	}
+}
+
+func validLoginToken(cfg *config.Config, token string) bool {
+	return cfg.App.AccessToken != "" && cfg.App.AccessToken == token
+}
+
+// A nil user identifies a login with the instance access token.
+func saveLoginSession(c *webContext, user *model.User) bool {
 	session, err := sessionStore.Get(c.Request, storeName)
 	if err != nil {
 		serve500(c)
-		return
+		return false
 	}
 	if err := sessionStore.Rotate(session); err != nil {
 		serve500(c)
-		return
+		return false
 	}
-	sessionStore.authenticateToken(session, c.Config.App.AccessToken)
-	recordConfigurationLogin(c, session, "token")
+	if user != nil {
+		sessionStore.authenticateUser(session, user)
+		recordConfigurationLogin(c, session, "password")
+	} else {
+		sessionStore.authenticateToken(session, c.Config.App.AccessToken)
+		recordConfigurationLogin(c, session, "token")
+	}
 	if err := session.Save(c.Request, c.Response); err != nil {
 		serve500(c)
-		return
+		return false
 	}
-	c.JSON(map[string]string{"status": "ok"})
+	return true
 }
 
 func serveLogout(c *webContext) {
@@ -549,6 +589,302 @@ func parseSearchQueryParams(r *http.Request) (*indexer.Query, error) {
 	return query, nil
 }
 
+// The built app shell lists the versioned stylesheet URLs in cascade order.
+func appStylesheets(shell []byte) []string {
+	doc, err := goquery.NewDocumentFromReader(bytes.NewReader(shell))
+	if err != nil {
+		return nil
+	}
+	return doc.Find("head link[rel~=stylesheet][href]").Map(func(_ int, link *goquery.Selection) string {
+		return link.AttrOr("href", "")
+	})
+}
+
+const basicInterfaceNotice = `<p><small>The full Nogon interface requires JavaScript.</small></p>`
+
+var basicSearchPage = template.Must(template.New("basic").Funcs(template.FuncMap{
+	"excerpt": sanitizer.SanitizeText,
+	"webURL": func(raw string) bool {
+		u, err := url.Parse(raw)
+		return err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Hostname() != ""
+	},
+}).Parse(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{or .Title "Search"}}</title>
+  {{range .Stylesheets}}<link rel="stylesheet" href="{{.}}">{{end}}
+</head>
+<body>
+<main class="basic-search">
+{{template "form" .}}
+{{with .Error}}<p role="alert">{{.}}</p>{{end}}
+{{with .SuggestionURL}}<p>Did you mean <a href="{{.}}">{{$.Results.QuerySuggestion}}</a>?</p>{{end}}
+{{with .Results}}
+  {{if or .History .Documents}}
+  <ol>
+    {{range .History}}{{template "result" .}}{{end}}
+    {{range .Documents}}{{template "result" .}}{{end}}
+  </ol>
+  {{else if $.NextPage}}<p>These results were shown on the first page.</p>
+  {{else if $.Continued}}<p>No more results.</p>
+  {{else}}<p>No results found.</p>{{end}}
+{{end}}
+{{with .NextPage}}<p><a rel="next" href="{{.}}">Next page</a></p>{{end}}
+</main>
+</body>
+</html>
+{{define "form"}}
+{{with .Title}}<h1>{{.}}</h1>{{end}}
+<form method="get" action="{{.Action}}">
+  <label for="query">Search</label>
+  {{with .Sort}}<input type="hidden" name="sort" value="{{.}}">{{end}}
+  <div>
+    <input type="search" id="query" name="q" value="{{.Query}}">
+    <button type="submit">Search</button>
+  </div>
+</form>
+` + basicInterfaceNotice + `
+{{end}}
+{{define "home"}}
+<main class="basic-search" id="basic-search" data-sveltekit-reload>
+  {{template "form" .}}
+  {{with .ResultsURL}}<p><a href="{{.}}">View search results</a></p>{{end}}
+</main>
+{{end}}
+{{define "refresh"}}<noscript><meta http-equiv="refresh" content="0; url={{.}}"></noscript>{{end}}
+{{define "result"}}
+<li>
+  <h2>{{if webURL .URL}}<a href="{{.URL}}">{{or .Title .URL}}</a>{{else}}{{or .Title .URL}}{{end}}</h2>
+  {{if .Title}}<small>{{.URL}}</small>{{end}}
+  {{with .Text}}<p>{{excerpt .}}</p>{{end}}
+</li>
+{{end}}`))
+
+func basicSearchURL(prefix string, params url.Values) string {
+	u := url.URL{Path: prefix + "/basic"}
+	query := url.Values{}
+	for _, key := range []string{"q", "sort", "page_key"} {
+		if value := params.Get(key); value != "" {
+			query.Set(key, value)
+		}
+	}
+	u.RawQuery = query.Encode()
+	return u.String()
+}
+
+type basicSearchForm struct {
+	Title, Action, Query, Sort string
+}
+
+func newBasicSearchForm(c *webContext, params url.Values) basicSearchForm {
+	form := basicSearchForm{
+		Title:  c.Config.App.Title,
+		Action: c.Config.BasePathPrefix() + "/basic",
+		Query:  params.Get("q"),
+	}
+	if sort := params.Get("sort"); sort != "" {
+		if _, ok := searchschema.LookupSort(sort); ok {
+			form.Sort = sort
+		}
+	}
+	return form
+}
+
+var basicLoginPage = template.Must(template.New("login").Parse(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Sign in{{with .Title}} · {{.}}{{end}}</title>
+  {{range .Stylesheets}}<link rel="stylesheet" href="{{.}}">{{end}}
+</head>
+<body>
+<main class="basic-search">
+  <h1>Sign in</h1>
+  {{with .Error}}<p role="alert">{{.}}</p>{{end}}
+  {{if or .Password .Token}}
+  <form method="post" action="{{.Action}}">
+    <input type="hidden" name="return_to" value="{{.ReturnTo}}">
+    <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+    {{if .Password}}
+    <label for="username">Username</label>
+    <div><input id="username" name="username" autocomplete="username" required></div>
+    <label for="password">Password</label>
+    <div><input id="password" name="password" type="password" autocomplete="current-password" required></div>
+    {{else}}
+    <label for="token">Access token</label>
+    <div><input id="token" name="token" type="password" autocomplete="off" required></div>
+    {{end}}
+    <button type="submit">Sign in</button>
+  </form>
+  {{end}}
+  {{range $label, $href := .Providers}}<p><a href="{{$href}}">Sign in with {{$label}}</a></p>{{end}}
+  ` + basicInterfaceNotice + `
+</main>
+</body>
+</html>`))
+
+func serveBasicLogin(c *webContext, stylesheets []string) {
+	c.Response.Header().Set("Cache-Control", webUIDocumentCacheControl)
+	c.Response.Header().Set("Referrer-Policy", "no-referrer")
+	params := c.Request.URL.Query()
+	if c.Request.Method == http.MethodPost {
+		if !parseRequestForm(c) {
+			return
+		}
+		params = c.Request.PostForm
+	}
+	prefix := c.Config.BasePathPrefix()
+	returnTo := prefix + "/basic"
+	if u, err := url.Parse(params.Get("return_to")); err == nil && !u.IsAbs() && u.Host == "" && u.Path == returnTo {
+		returnTo = basicSearchURL(prefix, u.Query())
+	}
+	if c.Authenticated {
+		status := http.StatusFound
+		if c.Request.Method == http.MethodPost {
+			status = http.StatusSeeOther
+		}
+		http.Redirect(c.Response, c.Request, returnTo, status)
+		return
+	}
+	page := struct {
+		Title, Action, ReturnTo, CSRF, Error string
+		Password, Token                      bool
+		Stylesheets                          []string
+		Providers                            map[string]string
+	}{
+		Title:       c.Config.App.Title,
+		Action:      prefix + "/basic/login",
+		ReturnTo:    returnTo,
+		Password:    c.Config.App.UserHandling && !c.Config.Server.OAuthOnly,
+		Token:       !c.Config.App.UserHandling && c.Config.App.AccessToken != "",
+		Stylesheets: stylesheets,
+	}
+	status := http.StatusOK
+	if c.Request.Method == http.MethodPost {
+		var user *model.User
+		switch {
+		case page.Password:
+			var err error
+			user, err = model.AuthenticateUser(params.Get("username"), params.Get("password"))
+			if err != nil {
+				page.Error = "Invalid username or password."
+			}
+		case page.Token:
+			if !validLoginToken(c.Config, params.Get("token")) {
+				page.Error = "Invalid access token."
+			}
+		default:
+			serve403(c)
+			return
+		}
+		if page.Error == "" {
+			if saveLoginSession(c, user) {
+				http.Redirect(c.Response, c.Request, returnTo, http.StatusSeeOther)
+			}
+			return
+		}
+		status = http.StatusUnauthorized
+	}
+	if page.Password || page.Token {
+		if c.csrf == "" && !issueCSRFToken(c) {
+			return
+		}
+		page.CSRF = c.csrf
+	}
+	if c.Config.App.UserHandling {
+		page.Providers = make(map[string]string)
+		labels := map[string]string{"github": "GitHub", "google": "Google", "oidc": "SSO"}
+		for provider := range c.Config.Server.OAuth {
+			values := url.Values{"provider": {provider}, "return_to": {returnTo}}
+			page.Providers[cmp.Or(labels[provider], provider)] = prefix + "/api/oauth?" + values.Encode()
+		}
+	}
+	c.Response.Header().Set("Content-Type", "text/html; charset=utf-8")
+	c.Response.WriteHeader(status)
+	if err := basicLoginPage.Execute(c.Response, page); err != nil {
+		log.Warn().Err(err).Msg("failed to write basic login page")
+	}
+}
+
+func serveBasicSearch(c *webContext, stylesheets []string) {
+	if !validSearchOrigin(c.Config, c.Request, true) {
+		serve403(c)
+		return
+	}
+	c.Response.Header().Set("Cache-Control", webUIDocumentCacheControl)
+	c.Response.Header().Set("Referrer-Policy", "no-referrer")
+	params := c.Request.URL.Query()
+	if !c.Config.App.Public && !c.Authenticated {
+		prefix := c.Config.BasePathPrefix()
+		c.Redirect(prefix + "/basic/login?return_to=" + url.QueryEscape(basicSearchURL(prefix, params)))
+		return
+	}
+	pageKey := params.Get("page_key")
+	page := struct {
+		basicSearchForm
+		Stylesheets   []string
+		Continued     bool
+		SuggestionURL string
+		NextPage      string
+		Error         string
+		Results       *indexer.Results
+	}{
+		basicSearchForm: newBasicSearchForm(c, params),
+		Stylesheets:     stylesheets,
+		Continued:       pageKey != "",
+	}
+	status := http.StatusOK
+	if strings.TrimSpace(page.Query) != "" {
+		if !page.Continued && redirectBangSearch(c, page.Query) {
+			return
+		}
+		const pageSize = 20
+		query := &indexer.Query{Text: page.Query, Highlight: "HTML", Limit: pageSize, PageKey: pageKey, Sort: page.Sort}
+		results, err := searchIndex(c.Indexer, query, c.effectiveRules(), c.UserID)
+		if err == nil && historyEnabled(c) {
+			err = addPriorityHistory(results, c.UserID, page.Query)
+		}
+		switch {
+		case errors.Is(err, querybuilder.ErrInvalidQuery):
+			page.Error = err.Error()
+			status = http.StatusBadRequest
+		case err != nil:
+			log.Error().Err(err).Msg("basic search error")
+			serve500(c)
+			return
+		default:
+			if page.Continued {
+				// Priority URLs were shown on the first page and already removed from the indexed hits.
+				results.History = nil
+			} else if c.Config.App.RedirectOnNoResults && len(results.Documents) == 0 && len(results.History) == 0 {
+				redirectExternalSearch(c, page.Query)
+				return
+			}
+			if !page.Continued && c.Config.App.ShowSuggestions && results.QuerySuggestion != "" {
+				page.SuggestionURL = basicSearchURL(c.Config.BasePathPrefix(), url.Values{
+					"q": {results.QuerySuggestion}, "sort": {page.Sort},
+				})
+			}
+			if results.PageKey != "" {
+				next := url.Values{"q": {page.Query}, "page_key": {results.PageKey}}
+				if page.Sort != "" {
+					next.Set("sort", page.Sort)
+				}
+				page.NextPage = page.Action + "?" + next.Encode()
+			}
+			page.Results = results
+		}
+	}
+	c.Response.Header().Set("Content-Type", "text/html; charset=utf-8")
+	c.Response.WriteHeader(status)
+	if err := basicSearchPage.Execute(c.Response, page); err != nil {
+		log.Warn().Err(err).Msg("failed to write basic search page")
+	}
+}
+
 // serveSearchHTTP executes a single search and writes a JSON response.
 func serveSearchHTTP(c *webContext, query *indexer.Query) {
 	r, err := doSearch(c.Indexer, query, c.effectiveRules(), c.UserID, historyEnabled(c))
@@ -574,7 +910,12 @@ func serveSearchHTTP(c *webContext, query *indexer.Query) {
 
 // serveSearchWebSocket upgrades the connection and serves searches over WebSocket.
 func serveSearchWebSocket(c *webContext) {
-	conn, err := ws.Upgrade(c.Response, c.Request, nil)
+	upgrader := websocket.Upgrader{
+		CheckOrigin: func(r *http.Request) bool {
+			return validSearchOrigin(c.Config, r, false)
+		},
+	}
+	conn, err := upgrader.Upgrade(c.Response, c.Request, nil)
 	if err != nil {
 		log.Error().Err(err).Msg("failed to upgrade websocket request")
 		return
@@ -637,16 +978,11 @@ func serveSearchWebSocket(c *webContext) {
 }
 
 func serveSearch(c *webContext) {
-	origin := c.Request.Header.Get("Origin")
-	// `?format=json` (or `Accept: application/json`) opts the caller into a
-	// pure JSON response and skips the same-host Origin check, so CLI tools
-	// and ad-hoc HTTP clients can hit the search endpoint without spoofing
-	// a nogon:// or legacy hister:// Origin header.
+	// Native JSON clients may omit Origin. Always validate a supplied origin.
 	jsonFormat := c.Request.URL.Query().Get("format") == "json" ||
 		c.Request.Header.Get("Accept") == "application/json"
-	if !jsonFormat && !c.Config.IsSameHost(origin) {
-		serve500(c)
-		log.Info().Str("Origin", origin).Msg("Invalid origin")
+	if !validSearchOrigin(c.Config, c.Request, jsonFormat) {
+		serve403(c)
 		return
 	}
 	query, err := parseSearchQueryParams(c.Request)
@@ -674,40 +1010,47 @@ func doSearch(idx *indexer.Indexer, query *indexer.Query, rules *config.Rules, u
 		return nil, err
 	}
 	if includeHistory {
-		hr, err := model.GetURLsByQuery(userID, oq)
-		if err == nil && len(hr) > 0 {
-			res.History = hr
-			priorityByURL := make(map[string]*model.URLCount, len(hr))
-			for _, h := range hr {
-				priorityByURL[h.URL] = h
+		// API searches still return indexed matches when optional history is unavailable.
+		_ = addPriorityHistory(res, userID, oq)
+		for _, h := range res.History {
+			if h.DocID != "" {
+				continue
 			}
-			filtered := res.Documents[:0]
-			for _, d := range res.Documents {
-				if h, ok := priorityByURL[d.URL]; ok {
-					if h.Text == "" {
-						h.Text = d.Text
-					}
-					populatePriorityResultDetails(h, d)
-					continue
-				}
-				filtered = append(filtered, d)
-			}
-			res.Documents = filtered
-			for _, h := range hr {
-				if h.DocID != "" {
-					continue
-				}
-				if d := idx.GetByURLAndUser(h.URL, userID); d != nil {
-					populatePriorityResultDetails(h, d)
-				}
+			if d := idx.GetByURLAndUser(h.URL, userID); d != nil {
+				populatePriorityResultDetails(h, d)
 			}
 		}
-		if oq != "" {
+		if oq != "" && res.QuerySuggestion == "" {
 			res.QuerySuggestion = model.GetQuerySuggestion(userID, oq)
 		}
 	}
 	res.SearchDuration = formatSearchDuration(time.Since(start))
 	return res, nil
+}
+
+func addPriorityHistory(res *indexer.Results, userID uint, text string) error {
+	history, err := model.GetURLsByQuery(userID, text)
+	if err != nil || len(history) == 0 {
+		return err
+	}
+	res.History = history
+	priorityByURL := make(map[string]*model.URLCount, len(history))
+	for _, h := range history {
+		priorityByURL[h.URL] = h
+	}
+	filtered := res.Documents[:0]
+	for _, d := range res.Documents {
+		if h, ok := priorityByURL[d.URL]; ok {
+			if h.Text == "" {
+				h.Text = d.Text
+			}
+			populatePriorityResultDetails(h, d)
+			continue
+		}
+		filtered = append(filtered, d)
+	}
+	res.Documents = filtered
+	return nil
 }
 
 func populatePriorityResultDetails(h *model.URLCount, d *document.Document) {
@@ -719,14 +1062,25 @@ func populatePriorityResultDetails(h *model.URLCount, d *document.Document) {
 }
 
 func searchIndex(idx *indexer.Indexer, query *indexer.Query, rules *config.Rules, userID uint) (*indexer.Results, error) {
+	original := query.Text
+	var aliases config.Aliases
 	if rules != nil {
-		query.Text = rules.ResolveAliases(query.Text)
+		aliases = rules.Aliases
+		expanded, err := querybuilder.ExpandAliases(original, aliases)
+		if err != nil {
+			return nil, err
+		}
+		query.Text = expanded
 	}
 	query.ScopeToUser(userID)
 	if rules != nil && rules.Priority != nil {
 		query.PriorityPatterns = rules.Priority.ReStrs
 	}
-	return idx.Search(query)
+	res, err := idx.Search(query)
+	if err == nil && !query.MatchAll && !query.FacetsOnly {
+		res.QuerySuggestion = querybuilder.SuggestFieldCorrection(original, aliases)
+	}
+	return res, err
 }
 
 func formatSearchDuration(duration time.Duration) string {
@@ -909,7 +1263,7 @@ func serveAddPDF(c *webContext) {
 	d := req.Document
 	clearSubmittedStorageReferences(d)
 	if shouldSkipSubmission(c, d) || c.Config.IsSameHost(d.URL) {
-		log.Debug().Str("url", d.URL).Msg("skip indexing pdf")
+		log.Debug().Str("url", logging.URL(d.URL)).Msg("skip indexing pdf")
 		c.Response.WriteHeader(http.StatusNotAcceptable)
 		return
 	}
@@ -931,7 +1285,7 @@ func serveAddPDF(c *webContext) {
 		return
 	}
 
-	log.Debug().Str("URL", d.URL).Msg("pdf added to index")
+	log.Debug().Str("URL", logging.URL(d.URL)).Msg("pdf added to index")
 	c.Response.WriteHeader(http.StatusCreated)
 }
 
@@ -961,6 +1315,24 @@ func serveUpdateLabel(c *webContext) {
 	c.JSON(map[string]any{"ok": true})
 }
 
+func (c *webContext) mutationQuery(input string) (string, bool) {
+	// Never substitute instance aliases if personal rules could not be loaded.
+	if c.Config.App.UserHandling && c.userRules == nil {
+		serve500(c)
+		return "", false
+	}
+	rules := c.effectiveRules()
+	if rules == nil {
+		return input, true
+	}
+	query, err := querybuilder.ExpandMutationAliases(input, rules.Aliases)
+	if err != nil {
+		http.Error(c.Response, err.Error(), http.StatusBadRequest)
+		return "", false
+	}
+	return query, true
+}
+
 func serveUpdateDocuments(c *webContext) {
 	var req types.UpdateDocumentsRequest
 	if !decodeRequestJSON(c, &req) {
@@ -982,11 +1354,15 @@ func serveUpdateDocuments(c *webContext) {
 			}
 		}
 	}
+	query, ok := c.mutationQuery(req.Query)
+	if !ok {
+		return
+	}
 	var sourceUserID *uint
 	if c.Config.App.UserHandling && !c.IsAdmin {
 		sourceUserID = &c.UserID
 	}
-	result, err := c.Indexer.UpdateByQuery(req.Query, sourceUserID, req.Changes, req.DryRun)
+	result, err := c.Indexer.UpdateByQuery(query, sourceUserID, req.Changes, req.DryRun)
 	if err != nil {
 		switch {
 		case errors.Is(err, indexer.ErrEmptyFilter),
@@ -1521,6 +1897,10 @@ func serveRulePreview(c *webContext) {
 }
 
 func serveGetFacets(c *webContext) {
+	if !validSearchOrigin(c.Config, c.Request, true) {
+		serve403(c)
+		return
+	}
 	params := c.Request.URL.Query()
 	q := &indexer.Query{
 		Text:       params.Get("q"),
@@ -1850,6 +2230,10 @@ func serveOpensearch(c *webContext) {
 const suggestLimit = 10
 
 func serveSuggest(c *webContext) {
+	if !validSearchOrigin(c.Config, c.Request, true) {
+		serve403(c)
+		return
+	}
 	// Sec-Fetch-Site is set by browsers and forbidden to JS, so a cross-site
 	// fetch() can't spoof it. Browser address-bar flows either omit the header
 	// (Firefox) or send "none" (Chrome); reject anything explicitly cross-site.
@@ -1981,23 +2365,28 @@ func serveDeleteAlias(c *webContext) {
 
 func serveDelete(c *webContext) {
 	var req struct {
-		Query  string `json:"query"`
-		DryRun bool   `json:"dry_run"`
+		Query   string `json:"query"`
+		DryRun  bool   `json:"dry_run"`
+		OwnOnly bool   `json:"own_only"`
 	}
 	if !decodeRequestJSON(c, &req) {
 		return
 	}
-	// Non-admin users may only delete their own documents.
+	query, ok := c.mutationQuery(req.Query)
+	if !ok {
+		return
+	}
+	// Scope the entire expression, including every OR branch, to the caller.
 	var userID *uint
-	if c.Config.App.UserHandling && !c.IsAdmin {
+	if c.Config.App.UserHandling && (!c.IsAdmin || req.OwnOnly) {
 		userID = &c.UserID
 	}
 	var count int
 	var err error
 	if req.DryRun {
-		count, err = c.Indexer.CountByQuery(req.Query, userID)
+		count, err = c.Indexer.CountByQuery(query, userID)
 	} else {
-		count, err = c.Indexer.DeleteByQuery(req.Query, userID, deleteDocumentRecords)
+		count, err = c.Indexer.DeleteByQuery(query, userID, deleteDocumentRecords)
 	}
 	if err != nil {
 		if errors.Is(err, indexer.ErrEmptyFilter) || errors.Is(err, querybuilder.ErrInvalidQuery) {
