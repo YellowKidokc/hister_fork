@@ -567,25 +567,6 @@
       </div>
     </div>
 
-    <div class="border-brutal-border space-y-2 border-b-[3px] px-5 py-4">
-      {#if canBookmark}
-        <Label for="bookmark-note">Bookmark note (optional)</Label>
-        <Input id="bookmark-note" bind:value={bookmarkNote} maxlength={1000} />
-        <Button
-          variant="outline"
-          class="w-full border-amber-600 bg-amber-100 font-bold text-amber-950 hover:bg-amber-200"
-          onclick={saveForReview}
-          disabled={savingBookmark}>Save for review</Button
-        >
-      {/if}
-      <Button variant="ghost" class="w-full" onclick={openInbox}>Open Source Inbox</Button>
-      {#if pendingReminder}
-        <p class="text-sm" role="status">
-          {pendingReminder} awaiting review. Nothing was sent to AI.
-        </p>
-      {/if}
-    </div>
-
     <!-- Reindex section -->
     {#if tabURL && $profile?.status === 'connected'}
       <div class="border-brutal-border border-b-[3px] px-5 py-4">
@@ -663,7 +644,31 @@
           </Button>
         </div>
       </div>
+    {/if}
 
+    <!-- Source Inbox works without a server connection. -->
+    <div class="border-brutal-border space-y-2 border-b-[3px] px-5 py-4">
+      {#if canBookmark}
+        <Label for="bookmark-note">Bookmark note (optional)</Label>
+        <Input id="bookmark-note" bind:value={bookmarkNote} maxlength={1000} />
+        <Button
+          variant="outline"
+          class="w-full border-amber-600 bg-amber-100 font-bold text-amber-950 hover:bg-amber-200"
+          onclick={saveForReview}
+          disabled={savingBookmark}
+        >
+          Save for review
+        </Button>
+      {/if}
+      <Button variant="ghost" class="w-full" onclick={openInbox}>Open Source Inbox</Button>
+      {#if pendingReminder}
+        <p class="text-sm" role="status">
+          {pendingReminder} awaiting review. Nothing was sent to AI.
+        </p>
+      {/if}
+    </div>
+
+    {#if tabURL && $profile?.status === 'connected'}
       {#if visualArchivesEnabled && tabURL && !isPageSkipped && /^https?:\/\//i.test(sourceTabURL)}
         <div class="border-brutal-border border-b-[3px] px-5 py-4">
           <Button

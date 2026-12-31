@@ -167,26 +167,26 @@
       Review selected with AI
     </button>
     <span>{selected.length} selected (up to 5 per review)</span>
-    <label
-      ><input
+    <label>
+      <input
         type="checkbox"
         checked={reminder}
         onchange={(event) => void changeReminder(event.currentTarget.checked)}
-      /> Remind me once a day when I open the extension</label
-    >
+      /> Remind me once a day when I open the extension
+    </label>
     <label><input type="checkbox" bind:checked={awaitingOnly} /> Awaiting review only</label>
   </div>
   <p role="status">{status}</p>
   {#each entries.filter((entry) => !awaitingOnly || !entry.reviewed) as entry (entry.id)}
     <article class="space-y-3 rounded border p-4" style="overflow-wrap:anywhere">
-      <label class="flex items-start gap-2"
-        ><input type="checkbox" value={entry.id} bind:group={selected} disabled={busy} /> Select {entry.title ||
-          entry.url}</label
-      >
+      <label class="flex items-start gap-2">
+        <input type="checkbox" value={entry.id} bind:group={selected} disabled={busy} /> Select {entry.title ||
+          entry.url}
+      </label>
       <p>
-        <a class="underline" href={entry.url} target="_blank" rel="noreferrer noopener"
-          >{entry.url}</a
-        >
+        <a class="underline" href={entry.url} target="_blank" rel="noreferrer noopener">
+          {entry.url}
+        </a>
       </p>
       {#if entry.note}<p>{entry.note}</p>{/if}
       <p>
@@ -202,29 +202,35 @@
             <button
               type="button"
               class="mr-2 rounded border px-2 py-1"
-              onclick={() => includeTag(entry, suggestion.tag)}>Use {suggestion.tag}</button
-            >{suggestion.reason}
+              onclick={() => includeTag(entry, suggestion.tag)}
+            >
+              Use {suggestion.tag}
+            </button>{suggestion.reason}
           </div>
         {:else}<p>No confident suggestions. You can enter your own tags.</p>{/each}
       {/if}
-      <label class="block"
-        >Tags (comma separated) <input
+      <label class="block">
+        Tags (comma separated) <input
           class="rounded border bg-transparent px-2 py-1"
           bind:value={drafts[entry.id]}
-        /></label
-      >
+        />
+      </label>
       <button
         type="button"
         class="rounded border px-2 py-1 font-bold"
         onclick={() => void approve(entry)}
-        disabled={busy}>Save approved tags</button
+        disabled={busy}
       >
+        Save approved tags
+      </button>
       <button
         type="button"
         class="rounded border px-2 py-1"
         onclick={() => void remove(entry)}
-        disabled={busy}>Remove bookmark</button
+        disabled={busy}
       >
+        Remove bookmark
+      </button>
     </article>
   {:else}
     <p>No bookmarks in this view.</p>
