@@ -435,7 +435,13 @@ func TestSettingsAccessConfirmationRequiresCandidateDestination(t *testing.T) {
 	cfg, handler, headers := newAccessSettingsTestServer(t, "token")
 	pending := activateReviewedSettings(t, cfg, handler, headers, `[{"path":"app.public","action":"set","value":false}]`)
 	body := fmt.Sprintf(`{"revision":%q}`, pending.Revision)
-	for _, destination := range []string{"http://other.example/nogon/api/settings/confirm", "http://127.0.0.1:4433/api/settings/confirm"} {
+	// Even a loopback alias accepted for ordinary requests cannot confirm a change.
+	for _, destination := range []string{
+		"http://other.example/nogon/api/settings/confirm",
+		"http://localhost:4433/nogon/api/settings/confirm",
+		"http://127.0.0.1:8080/nogon/api/settings/confirm",
+		"http://127.0.0.1:4433/api/settings/confirm",
+	} {
 		response := testutil.ServeHTTP(t, handler, http.MethodPost, destination, strings.NewReader(body), headers)
 		if response.Code != http.StatusNotFound && (response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "destination_required")) {
 			t.Fatalf("confirmed through a different destination: %s: %d %s", destination, response.Code, response.Body)
@@ -460,6 +466,7 @@ func TestSettingsAccessConfirmationAcceptsDefaultPort(t *testing.T) {
 	if status := reloadRequest(t, handler, "secret"); status != http.StatusOK {
 		t.Fatalf("setup reload: %d", status)
 	}
+	headers["Host"] = "example.com"
 	pending := activateReviewedSettings(t, cfg, handler, headers, `[{"path":"app.public","action":"set","value":false}]`)
 	body := fmt.Sprintf(`{"revision":%q}`, pending.Revision)
 	headers["Origin"] = "http://example.com"
@@ -1443,6 +1450,9 @@ func TestSettingsExtractorDrafts(t *testing.T) {
 	cfg, handler := newConfigurationTestServer(t, "token", "")
 	headers := map[string]string{"Authorization": "Bearer private-token", "Origin": "nogon://", "Content-Type": "application/json"}
 	revision, initial := readConfigurationState(t, handler, headers)
+	if limit := initial["extractors.mastodon.options.max_toots"]; !limit.Editable || limit.Value != float64(40) {
+		t.Fatal("Mastodon toot limit must be editable and default to 40")
+	}
 	if !initial["extractors.markdown.enable"].Editable || !initial["extractors.ytdlp.options.timeout"].Editable || initial["extractors.ytdlp.options.timeout"].Value != float64(15) {
 		t.Fatal("extractor controls do not expose editable defaults")
 	}
@@ -1466,6 +1476,7 @@ func TestSettingsExtractorDrafts(t *testing.T) {
 		}
 	}
 	for _, edit := range []string{
+		`{"path":"extractors.mastodon.options.max_toots","action":"set","value":41}`,
 		`{"path":"extractors.ytdlp.options.binary","action":"set","value":"private-executable"}`,
 		`{"path":"extractors.ytdlp.options.extra_args","action":"set","value":["--exec","private-command"]}`,
 		`{"path":"extractors.ytdlp.options","action":"set","value":{"binary":"private-executable"}}`,
@@ -1495,6 +1506,7 @@ func TestExtractorManagedSettingsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	edits := []config.SettingEdit{
+		{Path: "extractors.mastodon.options.max_toots", Action: "set", Value: json.RawMessage(`10`)},
 		{Path: "extractors.ytdlp.options.fetch_subtitles", Action: "set", Value: json.RawMessage(`true`)},
 		{Path: "extractors.ytdlp.options.extra_domains", Action: "set", Value: json.RawMessage(`[]`)},
 		{Path: "extractors.ytdlp.options.cookies_file", Action: "set", Value: json.RawMessage(`{"action":"replace","value":"private-cookie-file"}`)},
@@ -1519,6 +1531,9 @@ func TestExtractorManagedSettingsRoundTrip(t *testing.T) {
 	reloaded, _, err := config.LoadForInspection(filename, true)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if m := reloaded.Extractors["mastodon"]; m == nil || !m.Enabled(true) || m.Options["max_toots"] != 10 {
+		t.Fatal("restart lost the Mastodon toot limit or disabled the extractor")
 	}
 	if reloaded.Extractors["ytdlp"].Enabled(false) || reloaded.Extractors["ytdlp"].Options["cookies_file"] != "private-cookie-file" || reloaded.SemanticSearch.APIKey != "private-api-key" {
 		t.Fatal("restart lost extractor defaults or stored secrets")
@@ -1736,7 +1751,7 @@ func TestConfigurationRequestShape(t *testing.T) {
 			}
 			for _, chunked := range []bool{false, true} {
 				body := fmt.Sprintf(`{"revision":%q,"edits":[]}`, revision) + strings.Repeat(" ", int(maxRequestBodyBytes))
-				request := httptest.NewRequest(http.MethodPost, "/nogon/api/settings/"+operation, strings.NewReader(body))
+				request := testutil.NewRequest(http.MethodPost, "/nogon/api/settings/"+operation, strings.NewReader(body))
 				request.Header.Set("Origin", "nogon://")
 				if chunked {
 					request.ContentLength = -1
@@ -1752,7 +1767,7 @@ func TestConfigurationRequestShape(t *testing.T) {
 }
 
 func TestConfigurationPendingSources(t *testing.T) {
-	cfg, handler := newConfigurationTestServer(t, "token", "")
+	cfg, handler := newConfigurationTestServer(t, "token", "crawler:\n  headers:\n    X-Key: private-header\n")
 	headers := map[string]string{"Authorization": "Bearer private-token"}
 	revision, _ := readConfigurationState(t, handler, headers)
 	read := func() (*config.FieldState, string) {
@@ -1762,15 +1777,21 @@ func TestConfigurationPendingSources(t *testing.T) {
 			Revision string
 			Values   []config.FieldState
 			Pending  *struct {
-				Status string
-				Values []config.FieldState
+				Status       string
+				Values       []config.FieldState
+				ChangedPaths []string `json:"changed_paths"`
 			}
 		}
 		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &state) != nil {
 			t.Fatalf("read settings: %d %s", response.Code, response.Body)
 		}
-		if response.Header().Get("Cache-Control") != "no-store" || strings.Contains(response.Body.String(), "private-token") || strings.Contains(response.Body.String(), "future-token") {
-			t.Fatal("pending settings are cacheable or expose a token")
+		if response.Header().Get("Cache-Control") != "no-store" {
+			t.Fatal("pending settings are cacheable")
+		}
+		for _, secret := range []string{"private-token", "future-token", "private-header", "future-header"} {
+			if strings.Contains(response.Body.String(), secret) {
+				t.Fatal("pending settings exposed a credential")
+			}
 		}
 		if state.Revision != revision {
 			t.Fatal("reading pending settings changed the active revision")
@@ -1782,6 +1803,9 @@ func TestConfigurationPendingSources(t *testing.T) {
 		}
 		if state.Pending == nil {
 			return nil, ""
+		}
+		if !reflect.DeepEqual(state.Pending.ChangedPaths, []string{"app.title", "app.access_token", "crawler.headers"}) {
+			t.Errorf("pending settings did not identify the title and both rotated credentials: %v", state.Pending.ChangedPaths)
 		}
 		for _, field := range state.Pending.Values {
 			if field.Path == "app.title" {
@@ -1800,6 +1824,7 @@ func TestConfigurationPendingSources(t *testing.T) {
 	}
 	updated := strings.Replace(string(raw), "  subtitle: File subtitle", "  subtitle: File subtitle\n  title: File title", 1)
 	updated = strings.Replace(updated, "private-token", "future-token", 1)
+	updated = strings.Replace(updated, "private-header", "future-header", 1)
 	if err := os.WriteFile(cfg.Filename(), []byte(updated), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -1818,6 +1843,35 @@ func TestConfigurationPendingSources(t *testing.T) {
 	managed, err := os.ReadFile(cfg.FullPath("config.web.yml"))
 	if err != nil || string(managed) != "app:\n  title: Web title\n" {
 		t.Fatal("inspection modified web selections")
+	}
+}
+
+func TestConfigurationPendingPathsKeepInheritedSettings(t *testing.T) {
+	cfg, handler := newConfigurationTestServer(t, "token", "")
+	headers := map[string]string{"Authorization": "Bearer private-token"}
+	raw, err := os.ReadFile(cfg.Filename())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		change string
+		want   []string
+	}{
+		{"# comment only\n", []string{}},
+		// The timeout now comes from the file even though its value matches the default.
+		{"extractors:\n  ytdlp:\n    options:\n      timeout: 15\n", []string{"extractors.ytdlp.options.timeout"}},
+	} {
+		if err := os.WriteFile(cfg.Filename(), []byte(string(raw)+tc.change), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		response := testutil.ServeHTTP(t, handler, http.MethodGet, "/nogon/api/settings", nil, headers)
+		var state struct{ Pending *pendingConfiguration }
+		if response.Code != http.StatusOK || json.Unmarshal(response.Body.Bytes(), &state) != nil || state.Pending == nil || state.Pending.Status != "changed" {
+			t.Fatal("missing pending configuration")
+		}
+		if !reflect.DeepEqual(state.Pending.ChangedPaths, tc.want) {
+			t.Errorf("pending paths = %v, want %v", state.Pending.ChangedPaths, tc.want)
+		}
 	}
 }
 
@@ -2051,7 +2105,7 @@ func TestConfigurationSessionAndCSRF(t *testing.T) {
 						}
 						cookie = responseSessionCookie(t, login)
 					}
-					request := httptest.NewRequest(http.MethodGet, "/nogon/api/config", nil)
+					request := testutil.NewRequest(http.MethodGet, "/nogon/api/config", nil)
 					if cookie != nil {
 						request.AddCookie(cookie)
 					}
@@ -2061,7 +2115,7 @@ func TestConfigurationSessionAndCSRF(t *testing.T) {
 					revision, _ := readConfigurationState(t, handler, map[string]string{"Cookie": cookie.String()})
 					for _, origin := range []string{"", "https://other.example", "moz-extension://extension", "chrome-extension://extension", "safari-web-extension://extension"} {
 						for _, csrf := range []string{"", "wrong", public.Header().Get("X-CSRF-Token")} {
-							request := httptest.NewRequest(http.MethodPost, "/nogon/api/settings/"+operation, strings.NewReader(fmt.Sprintf(`{"revision":%q,"edits":[]}`, revision)))
+							request := testutil.NewRequest(http.MethodPost, "/nogon/api/settings/"+operation, strings.NewReader(fmt.Sprintf(`{"revision":%q,"edits":[]}`, revision)))
 							request.AddCookie(cookie)
 							request.Header.Set("Content-Type", "application/json")
 							request.Header.Set("Origin", origin)
@@ -2475,7 +2529,7 @@ func TestReloadPreservesAuthenticatedSession(t *testing.T) {
 	if status := reloadRequest(t, handler, "secret"); status != http.StatusOK {
 		t.Fatalf("reload: %d", status)
 	}
-	req := httptest.NewRequest(http.MethodGet, "/nogon/api/history", nil)
+	req := testutil.NewRequest(http.MethodGet, "/nogon/api/history", nil)
 	req.AddCookie(cookie)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)

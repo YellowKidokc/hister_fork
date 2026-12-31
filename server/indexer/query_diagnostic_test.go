@@ -15,7 +15,12 @@ func TestInvalidQueriesDoNotSearchOrMutate(t *testing.T) {
 	defer idx.Close()
 	doc := &document.Document{URL: "https://example.com/diagnostic", Title: "needle", UserID: 1}
 	addUpdateTestDocument(t, idx, doc)
-	for _, input := range []string{`needle OR`, `"needle`, `NOT ()`, `title:`, `url_re:[`} {
+	for _, input := range []string{
+		`needle OR`, `"needle`, `NOT ()`, `title:`, `url_re:[`,
+		`needle -type:pdf`, `* OR visits:many`, `needle -user_id:oops`, `needle -added:>2026-02-29`,
+		`* OR updated:2026-05..2026-04`, `needle -added:..2026-02-29`, `added:..`,
+		`needle -has:processed`, `needle -site:*.com`, `needle -language:zz`,
+	} {
 		t.Run(input, func(t *testing.T) {
 			if _, err := idx.Search(&Query{Text: input, UserID: 1, SemanticEnabled: true}); err == nil {
 				t.Error("search accepted an invalid query")

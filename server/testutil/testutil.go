@@ -6,6 +6,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/asciimoo/nogon/config"
@@ -19,6 +20,9 @@ func Config(t testing.TB) *config.Config {
 	// The shipped default ignores robots.txt; tests start from the conservative
 	// setting so robots handling stays covered, and opt out explicitly.
 	cfg.Crawler.NoRobots = false
+	if err := cfg.UpdateBaseURL(""); err != nil {
+		t.Fatal(err)
+	}
 	return cfg
 }
 
@@ -66,10 +70,24 @@ func WriteFile(t testing.TB, dir, name string, content []byte) string {
 	return path
 }
 
+// NewRequest uses Nogon's default Host for relative targets. Tests with a
+// different public URL can pass an absolute target.
+func NewRequest(method, target string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(method, target, body)
+	if strings.HasPrefix(target, "/") {
+		req.Host = config.DefaultServerAddress
+	}
+	return req
+}
+
 func ServeHTTP(t testing.TB, handler http.Handler, method, target string, body io.Reader, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(method, target, body)
+	req := NewRequest(method, target, body)
 	for k, v := range headers {
+		if strings.EqualFold(k, "Host") {
+			req.Host = v
+			continue
+		}
 		req.Header.Set(k, v)
 	}
 	rec := httptest.NewRecorder()

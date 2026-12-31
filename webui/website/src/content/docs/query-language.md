@@ -17,9 +17,29 @@ nogon
 
 This searches for "nogon" in the title, text content, URL, and domain of all indexed pages.
 
+Use [search aliases](rules#aliases) as shortcuts for whole expressions. If `work`
+means `site:example.com OR site:example.org`, then `work guide` requires `guide`
+on either site. Use `-work` to exclude both sites. The phrase `"my work notes"`
+and the field value `title:work` keep the word `work`.
+
+## Semantic Search and Filters
+
+With [semantic search](configuration#semantic-search) on, `privacy site:example.com -label:archived`
+can find pages about data protection. Every result must still be on the selected site and must
+exclude the `archived` label.
+
+Only unquoted search words go to the embedding model. Field filters, exclusions, quoted phrases,
+and wildcard patterns still have to match. An `OR` group that mixes words and filters stays together.
+For example, in `privacy (guide OR label:research)`, only `privacy` can match by meaning.
+
+Queries with no words left for semantic search and queries containing `id:` use keyword search alone.
+Filters can reduce the number of related results because they apply to the closest matches.
+
 ## Pinned Searches
 
-Choose **Actions** → **Pin search** to keep a query with its filters and sort order. You can also use the pin button beside a recent search on the home page.
+Choose **Actions** → **Pin search** to keep a query with its filters and sort order.
+
+On the home page, choose **Edit** beside **Recent searches**. Use the pin button to save a search or **×** to hide it from the home page without deleting it from history. Choose **Done** to finish.
 
 Choose a query under **Pinned searches** to run it again, or use its unpin button to remove it. Pins are saved in this browser for the current Nogon instance and account.
 
@@ -28,10 +48,10 @@ Choose a query under **Pinned searches** to run it again, or use its unpin butto
 Use double quotes to search for exact phrases:
 
 ```textplain
-"privacy policy"
+"slay the spire"
 ```
 
-This finds pages containing the exact phrase "privacy policy" (not just pages with both words separately).
+The search `slay the spire` can find the words across a title, body, or URL. With quotes, `"slay the spire"` requires the words together in the title or body, including `the`.
 
 Quotes also keep query operators literal. For example, `"domain:example.com"` searches for that
 phrase in document content, and `"-archived"` does not exclude documents. To exclude a phrase,
@@ -59,9 +79,25 @@ Close every quote and group, supply a value after a field name, and put a term o
 rejected. Quote literal operators or escape punctuation, for example `"OR"` or `\(example\)`.
 Invalid URL regular expressions also report an error.
 
+Nogon checks document types, visit counts, user IDs, dates, site names, language tags, and
+`has:` fields, including values inside groups and exclusions. For example, `type:pdf` and
+`added:>2026-02-29` report errors. To search for the text itself, quote the whole expression
+as `"type:pdf"` or escape the colon as `type\:pdf`.
+
 Search, update, and delete operations reject these invalid queries. In the web and terminal
 clients, correct the query to resume searching. Text containing an unknown field name, such
 as `unknown:value`, remains ordinary search text.
+
+## Search Suggestions
+
+Enable **Show suggestions** in **Actions** to complete a field or value at the cursor.
+In `type:(web|re)`, place the cursor after `re` and choose `remote` to get `type:(web|remote)`.
+Use the arrow keys to highlight a suggestion and press Tab to accept it.
+
+Typing `domian:example.org` can suggest
+`domain:example.org`. Select the suggestion to use the filter. Your original query keeps running
+until you accept the correction. Nogon suggests one field at a time and skips ambiguous spellings,
+quoted text, and field values.
 
 ## Field-Specific Searches
 
@@ -82,8 +118,8 @@ You can search within specific fields using the `field:value` syntax:
 - **metadata.KEY:** - Match an exact metadata value, such as `metadata.source:linkding`
 - **type:** - Filter by document type (`web` for websites, `file` or `local` for local files)
 - **visits:** - Filter by visit count, with exact values (`visits:1`), bounded ranges (`visits:2..4`), or open ranges (`visits:10..`)
-- **added:** Filter by when a document was first added, using a relative duration such as `added:>90d` or an absolute date such as `added:>=2026-04-01`
-- **updated:** Filter by when a document was last updated, using a relative duration such as `updated:>90d` or an absolute date such as `updated:<2026-05-01`. Relative durations support seconds (`s`), minutes (`m`), hours (`h`), days (`d`), and weeks (`w`). Absolute dates use `YYYY-MM-DD` and midnight UTC
+- **added:** Filter by when a document was first indexed, as in `added:2026-04`.
+- **updated:** Filter by when a document was last updated, as in `updated:yesterday`.
 - **user_id:** - Filter by user ID (admin use; e.g., `user_id:3`)
 
 **Examples:**
@@ -122,7 +158,7 @@ Missing values, null, empty strings, whitespace only strings, and empty collecti
 absent. Numeric zero and boolean false count as present. Arrays and nested metadata objects
 count as present when they contain at least one nonempty stored value. For example,
 `has:metadata.author.name` checks a nested author name. Field names and metadata keys are
-case sensitive. Unsupported field names match no documents.
+case sensitive. Unsupported fields such as `has:processed` report an error.
 
 Both filters support negation and alternatives:
 
@@ -156,7 +192,7 @@ See [Language Settings and Detection](/docs/language-detection) for supported co
 label:research
 ```
 
-Finds documents with a matching label.
+Finds documents with a matching label. In the web app, select a label on a result to add it to your current search. Select it again to remove the filter.
 
 ```textplain
 metadata.source:linkding
@@ -192,19 +228,28 @@ Finds web pages (indexed from URLs).
 visits:10..
 ```
 
-Finds pages visited 10 or more times.
+Finds pages visited 10 or more times. Visit counts and user IDs must be whole numbers from
+0 to 9007199254740991. Write ranges in increasing order, such as `visits:2..4`. Put the minus
+sign before the field to exclude a value, as in `-visits:1`.
 
-```textplain
-updated:>90d
-```
+Both `added:` and `updated:` accept years, months, days, `today` and `yesterday`.
+Calendar periods use UTC. A range includes both endpoints in full.
 
-Finds pages that have not been updated in more than 90 days. Use `added:>90d` to compare against the time a page was first added. The comparison operators `<`, `<=`, `>`, and `>=` are supported.
+| Query                            | Matches                                |
+| -------------------------------- | -------------------------------------- |
+| `added:2026`                     | First indexed in 2026                  |
+| `updated:2026-04`                | Updated during April 2026              |
+| `added:2026-04-10`               | First indexed on April 10, 2026        |
+| `updated:2026-04-10..2026-04-12` | Updated on April 10, 11 or 12          |
+| `added:..2026-04`                | First indexed by the end of April 2026 |
+| `updated:yesterday..`            | Updated since the start of yesterday   |
 
-```textplain
-updated:>=2026-04-01 updated:<2026-05-01
-```
+Use `updated:today` for the current UTC day or `updated:<24h` for the last 24 hours.
+Durations support seconds (`s`), minutes (`m`), hours (`h`), days (`d`) and weeks (`w`).
+For example, `updated:>90d` finds pages last updated more than 90 days ago.
 
-Finds pages updated during April 2026. Absolute comparisons apply directly to the timestamp. Using the following day as an exclusive upper bound includes the entire final day. Relative comparisons apply to elapsed time, so `updated:>90d` means older than 90 days.
+The operators `<`, `<=`, `>` and `>=` compare dates at midnight UTC. For example,
+`updated:>=2026-04-01 updated:<2026-05-01` is equivalent to `updated:2026-04`.
 
 ```textplain
 user_id:3
@@ -288,6 +333,17 @@ title:*firewall*
 ```
 
 URL wildcard matching ignores letter case, so `url:*readme*` also matches a path ending in `README.md`.
+
+Use `\*` and `\?` for literal asterisks and question marks, even inside quoted labels and URLs.
+On its own, `*` matches everything. A search for `\*` finds an asterisk in a title, page text, or address.
+
+- `label:project\*` matches the exact label `project*`.
+- `label:project\**` also matches labels such as `project*notes`.
+- `url:*/search\?q=*` requires a literal `?`. In a wildcard pattern, an unescaped `?` matches one
+  character. In an exact URL such as `url:https://example.com/search?q=foo`, the `?` is already literal.
+
+Quoted text such as `title:"C++"` includes the plus signs. Searching for literal punctuation in titles
+and page text can be slower. Add a filter such as `domain:example.com` to narrow the search.
 
 ## URL Regular Expressions
 
@@ -547,8 +603,9 @@ Use the search web UI to build a query that selects unwanted documents. For exam
 domain:example.com updated:>90d
 ```
 
-Bulk deletion in the web interface removes every document matching the query, including
-matches beyond the displayed results. See [Deleting Documents](data-lifecycle#deleting-documents)
+Bulk deletion in the web interface includes matches beyond the displayed results. On a shared
+server it removes only your own matching documents, even if you are an administrator.
+See [Deleting Documents](data-lifecycle#deleting-documents)
 for deletion scope and command line examples.
 
 ### Finding Documentation

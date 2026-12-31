@@ -1,6 +1,28 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 import { expect, test } from '@playwright/test';
 
+test('visitors can get troubleshooting help or support the project', async ({ page, isMobile }) => {
+  await page.goto('/docs/troubleshooting');
+  const article = page.getByRole('article');
+  await expect
+    .soft(article.getByRole('link', { name: 'Ask the community', exact: true }))
+    .toHaveAttribute('href', 'https://discord.gg/beEyuHxRSs');
+  await expect
+    .soft(article.getByRole('link', { name: 'Report a bug', exact: true }))
+    .toHaveAttribute('href', 'https://github.com/asciimoo/nogon/issues/new');
+
+  const header = page.getByRole('banner');
+  if (isMobile) {
+    // The diagnostic command's copy button appears once the page is interactive.
+    await expect(article.getByRole('button', { name: 'Copy code block' }).first()).toBeVisible();
+    await header.getByRole('button', { name: 'Open menu' }).click();
+  }
+  const support = header.getByRole('link', { name: /^support us$/i });
+  await expect(support).toHaveAttribute('href', '/support');
+  await support.click();
+  await expect(page.getByRole('heading', { name: 'Sponsor Development' })).toBeVisible();
+});
+
 test('Markdown renders imported configuration cards and the quickstart image preview', async ({
   page,
 }) => {
@@ -108,6 +130,15 @@ test('new users can follow the setup steps from installation to their first sear
     const setup = page.getByRole('region', { name: 'Start searching with Nogon' });
     await setup.getByRole('link', { name: new RegExp(link) }).click();
     await expect(page.getByRole('heading', { name: destination, exact: true })).toBeInViewport();
+    if (link === 'Connect your browser') {
+      const article = await page.getByRole('article').innerText();
+      const afterInstallLinks = article.split('Install from Firefox Add-ons')[1];
+      expect(afterInstallLinks).toBeDefined();
+      const extensionSetup = afterInstallLinks.split('Accessing the Web Interface')[0];
+      for (const control of ['Automatic indexing', 'Index this page now', 'This Domain']) {
+        expect(extensionSetup).toContain(control);
+      }
+    }
     if (link === 'Find your first page') {
       await expect(
         page.getByText('Search for a few distinctive words from the page.', { exact: false }),
@@ -120,6 +151,36 @@ test('new users can follow the setup steps from installation to their first sear
   await expect(
     page.getByRole('heading', { name: 'Configuration Reference', level: 1 }),
   ).toBeVisible();
+});
+
+test('the import guide links directly to the failed URL retry instructions', async ({ page }) => {
+  await page.goto('/docs/import');
+  await page.getByRole('link', { name: 'Retrying Failed URLs', exact: true }).click();
+  await expect(
+    page.getByRole('heading', { name: 'Inspect Failures', exact: true }),
+  ).toBeInViewport();
+});
+
+test('the installation guide starts with links to each installation method', async ({ page }) => {
+  await page.goto('/docs/installing');
+  const article = page.getByRole('article');
+  const title = 'Choose an installation method';
+  await expect(article.getByRole('heading', { level: 2 }).first()).toHaveText(title);
+  const chooser = article.getByRole('navigation', { name: title });
+
+  for (const [method, anchor] of [
+    ['Prebuilt binary', 'prebuilt-binary'],
+    ['Homebrew', 'homebrew'],
+    ['Docker', 'docker'],
+    ['Nix', 'nix'],
+    ['Proxmox VE', 'proxmox-ve'],
+    ['Systemd', 'systemd'],
+    ['Build from source', 'building-from-source'],
+  ]) {
+    await chooser.getByRole('link', { name: method, exact: true }).click();
+    await expect(page).toHaveURL(`/docs/installing#${anchor}`);
+    await expect(article.locator('h2:target')).toBeInViewport();
+  }
 });
 
 test('Start Here guides follow setup without a separate task section', async ({ page }) => {

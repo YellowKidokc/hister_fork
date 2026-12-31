@@ -163,6 +163,10 @@ permission or replace field validation.
 ### Configuration editing API
 
 `GET /api/settings` returns redacted field state and an opaque revision.
+When `pending.status` is `changed`, use `pending.changed_paths` to identify changes
+in values or sources. The server compares settings before redaction, so a credential
+rotation appears even when both values are hidden. A comment alone leaves the list empty.
+Use the full `pending.values` snapshot to evaluate which controls become available.
 Field metadata includes a top level `category` and an optional display `group`.
 The backend catalog defines groups and field order; clients preserve that order
 when grouping fields within each category.
@@ -338,7 +342,8 @@ server with automatic rebuilds. It installs `air` when that tool is not already
 available.
 
 Use focused tests while developing. Run the complete Go suite before handing
-off a broad or high risk change.
+off a broad or high risk change. If the linker runs out of temporary disk
+space, use `go test -p 2 ./...` to limit how many packages build at once.
 
 The app browser tests use Chromium with desktop and mobile layouts. Install the
 browser before the first run:
@@ -451,8 +456,10 @@ full application or activate services; native launchd activation still needs
 verification on macOS.
 
 Module exports have stable identities so importing both names loads each module
-once. Linux service names, Darwin agent names, and legacy environment defaults
-remain unchanged. `go test . -run TestSystemdServiceAliasInstallation` uses
+once. NixOS uses the host's service module. The flake adds the Nogon aliases
+only on hosts that still ship the Hister module.
+
+`go test . -run TestSystemdServiceAliasInstallation` uses
 `systemctl --root` with a temporary fixture to verify that enabling the supplied
 unit creates `nogon.service` as an alias of `hister.service`. See the
 [systemd alias documentation](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)
@@ -802,10 +809,11 @@ language's analyzer and index. Norwegian Bokmal (`nb`) uses analyzer `no` and
 `index_no.db`; Chinese, Japanese, and Korean share the CJK analyzer while keeping
 separate indexes. Unknown languages and tags without an analyzer use `index.db`.
 
-`server/document` runs Lingua on extracted text. Low accuracy uses trigram
-models; high accuracy can use models for one through five letters on short
-text. Both modes use trigrams for text with at least 120 letters. Models load
-lazily and remain cached for the process lifetime.
+`server/document/detector` bundles the Lingua models. Use `detector.New()`
+for the defaults or `detector.NewFor(codes, lowAccuracy)` to configure detection.
+Low accuracy uses trigram models. High accuracy can use models for one through
+five letters on short text. Both modes use trigrams for text with at least
+120 letters. Models load lazily and remain cached for the process lifetime.
 
 The built in detector requires at least 12 Unicode letters or four letters
 from the Han, Hiragana, Katakana, or Hangul scripts. It then requires a top
@@ -831,12 +839,12 @@ it and reevaluate saved content. Title edits also reevaluate unpinned web
 documents. Updates load stored HTML to preserve agreeing regional declarations.
 
 The authored regression corpus in
-`server/document/testdata/language_corpus.json` covers eleven languages and
+`server/document/detector/testdata/language_corpus.json` covers eleven languages and
 short or empty inputs in both accuracy modes. It checks expected behavior,
 not accuracy on representative browsing collections. Run the focused tests with:
 
 ```bash
-go test ./server/languages ./server/document ./server/indexer/... ./cmd
+go test ./server/languages ./server/document/... ./server/indexer/... ./cmd
 ```
 
 ## Extractor Development
@@ -1253,10 +1261,17 @@ If a client requests another version during initialization, Nogon offers
 | `notifications/initialized` | Acknowledged with 202 when sent as a notification           |
 | `notifications/cancelled`   | Acknowledged with 202 when sent as a notification           |
 
-Every tool advertises an `outputSchema`. Tool call results include the required
-`content` field and a `structuredContent` object conforming to that schema.
-Clients should use `structuredContent` and enforce the `untrusted_content`
-trust markers when placing results into model context.
+Each tool accepts only arguments declared in its `inputSchema`. Check for a
+JSON RPC `error` first, for example when the tool name is unknown. Then check
+`result.isError` before reading `result.structuredContent`.
+
+Invalid arguments, missing documents and disabled history return
+`result.isError: true` with a diagnostic in `result.content[0].text` and no
+`structuredContent`. Treat echoed input as untrusted data.
+
+Successful calls include `content` and a `structuredContent` object matching
+the tool's `outputSchema`. Enforce the `untrusted_content` trust markers when
+placing results into model context.
 
 ## File Extraction
 

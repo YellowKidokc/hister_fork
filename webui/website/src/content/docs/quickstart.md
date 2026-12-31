@@ -40,6 +40,10 @@ Install one or more of the following extensions to index any pages you _newly_ v
 - **Chrome**: [Install from Chrome Web Store](https://chromewebstore.google.com/detail/nogon/cciilamhchpmbdnniabclekddabkifhb)
 - **Firefox**: [Install from Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/nogon/) (also available on Firefox Mobile!)
 
+To choose which pages you save, open the Nogon extension popup and turn off **Automatic indexing**. Choose **Index this page now** to save the current page while automatic indexing is off.
+
+To keep automatic indexing on but skip a particular site, open the popup on that site and choose **This Domain** under **Disable indexing**.
+
 The extension defaults to `http://127.0.0.1:4433`. Change the server URL if Nogon runs elsewhere.
 
 To search Nogon from your browser's address bar, add your Nogon instance as a custom search engine in the browser settings.
@@ -52,15 +56,17 @@ In particular, they will never make requests to any site you are visiting (they 
 Type <http://localhost:4433> (or, equivalently, `http://127.0.0.1:4433`) into your browser's address bar, and you will access Nogon's interface.
 There, you can perform searches, add indexing rules... feel free to look around!
 
+If JavaScript is unavailable, the home page automatically shows the basic search form. You can also add `/basic` to your Nogon address to use it at any time. Web results open directly. File results show their paths and excerpts only. To sign in on a private instance, allow cookies for your Nogon site.
+
 To find your first page:
 
-1. With the server running and the extension enabled, visit a page you want to keep.
+1. With the server running and the extension enabled, visit a page you want to keep. If you turned off automatic indexing, choose **Index this page now** in the popup.
 2. Open Nogon at <http://127.0.0.1:4433> and refresh to check that the indexed page count has increased.
 3. Search for a few distinctive words from the page. Open the matching result or its stored preview.
 
 <img src={screenshot} alt="Screenshot of Nogon's landing page" />
 
-As you visit more pages in your browser (with the extension enabled), the number of indexed pages should increase!
+With automatic indexing on, the number of indexed pages should increase as you visit new pages on sites you allow.
 (Just refresh the page to update it.)
 If the number fails to increase, check that your browser extension is installed, enabled, and configured to the right URL.
 

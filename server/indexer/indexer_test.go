@@ -2,10 +2,12 @@ package indexer
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -215,6 +217,45 @@ func TestMultiBatchDurationIncludesBatchCommitDelay(t *testing.T) {
 
 type bleveIndex interface {
 	bleve.Index
+}
+
+type countingBatchIndex struct {
+	bleveIndex
+	sizes []int
+}
+
+func (i *countingBatchIndex) Batch(batch *bleve.Batch) error {
+	i.sizes = append(i.sizes, batch.Size())
+	return i.bleveIndex.Batch(batch)
+}
+
+func TestAddDocumentBatchesExtraDocuments(t *testing.T) {
+	idx := newTestIndexer(t, testutil.Config(t))
+	defer idx.Close()
+
+	base := idx.getOrCreate(document.UnknownLanguage)
+	counter := &countingBatchIndex{bleveIndex: base}
+	idx.indexesMu.Lock()
+	idx.indexers[base.Name()] = counter
+	idx.indexesMu.Unlock()
+
+	child := func(url string) *document.Document {
+		return &document.Document{URL: "https://example.com/" + url, Text: url, Processed: true, Language: document.UnknownLanguage}
+	}
+	parent, first, second, nested := child("parent"), child("first"), child("second"), child("nested")
+	parent.ExtraDocuments = []*document.Document{first, second}
+	first.ExtraDocuments = []*document.Document{nested}
+	if err := idx.AddDocument(parent); err != nil {
+		t.Fatal(err)
+	}
+	if len(counter.sizes) != 1 || counter.sizes[0] != 3 {
+		t.Fatalf("batch sizes = %v, want [3]", counter.sizes)
+	}
+	for _, doc := range []*document.Document{parent, first, second, nested} {
+		if idx.GetByURLAndUser(doc.URL, 0) == nil {
+			t.Errorf("missing document %s", doc.URL)
+		}
+	}
 }
 
 type delayedBatchIndex struct {
@@ -890,6 +931,17 @@ func TestSearchFiltersByAbsoluteDate(t *testing.T) {
 	if len(gotURLs) != 2 || !gotURLs[documents[1].URL] || !gotURLs[documents[2].URL] {
 		t.Fatalf("absolute date search returned %#v, want boundary and after documents", res.Documents)
 	}
+
+	const calendarQuery = "added:2025-12..2026-01-01"
+	if n, err := idx.CountByQuery(calendarQuery, nil); err != nil || n != 2 {
+		t.Fatalf("count for %q = %d, %v, want 2", calendarQuery, n, err)
+	}
+	if n, err := idx.DeleteByQuery(calendarQuery, nil, nil); err != nil || n != 2 {
+		t.Fatalf("deleted for %q = %d, %v, want 2", calendarQuery, n, err)
+	}
+	if idx.GetByURLAndUser(documents[2].URL, 0) == nil {
+		t.Fatal("document at midnight after the last day was deleted")
+	}
 }
 
 func TestSearchVisitCountFacets(t *testing.T) {
@@ -1139,6 +1191,148 @@ func TestSearchReturnsKeywordResultsAfterQueryEmbeddingTimeout(t *testing.T) {
 	}
 	if !result.SemanticEnabled {
 		t.Fatal("search did not attempt semantic embedding")
+	}
+}
+
+func TestSemanticSearchEmbeddingRequests(t *testing.T) {
+	var input atomic.Pointer[string]
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct{ Input string }
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+			t.Errorf("decode embedding request: %v", err)
+			http.Error(w, "bad input", http.StatusBadRequest)
+			return
+		}
+		input.Store(&request.Input)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":[{"embedding":[0.25,0.75]}]}`))
+	}))
+	defer server.Close()
+	idx := newTestIndexer(t, snippetConfig(t, 80))
+	defer idx.Close()
+	idx.embedder = vectorstore.NewEmbedder(&config.SemanticSearch{
+		EmbeddingEndpoint: server.URL, EmbeddingModel: "test", Dimensions: 2,
+	})
+	idx.vectorStore = &snippetVectorStore{}
+	for _, q := range []*Query{
+		{Text: "label:private -draft"},
+		{Text: "solar id:123"},
+		{Text: "solar", MatchAll: true},
+		{Text: "solar", Facets: true, FacetsOnly: true},
+	} {
+		q.SemanticEnabled = true
+		res, err := idx.Search(q)
+		if err != nil || res.SemanticEnabled || input.Load() != nil {
+			t.Fatalf("expected no embedding request for %+v, got %+v, %v", q, res, err)
+		}
+	}
+	res, err := idx.Search(&Query{Text: "solar label:private -draft energy sort:date", SemanticEnabled: true})
+	if err != nil || !res.SemanticEnabled || input.Load() == nil || *input.Load() != "solar energy" {
+		t.Fatalf("expected only solar energy to be embedded, got %+v, %v", res, err)
+	}
+}
+
+func TestSemanticSearchRespectsQueryAndOwnership(t *testing.T) {
+	var requests atomic.Int64
+	server := embeddingTestServer(t, &requests)
+	defer server.Close()
+	idx := newTestIndexer(t, snippetConfig(t, 80))
+	defer idx.Close()
+	store := &snippetVectorStore{}
+	docs := []*document.Document{
+		{URL: "https://a.test/personal", Domain: "a.test", Title: "Privacy", UserID: 1},
+		{URL: "https://b.test/global", Domain: "b.test", Title: "Data protection"},
+		{URL: "https://c.test/other", Domain: "c.test", Title: "Privacy"},
+		{URL: "https://a.test/old", Domain: "a.test", Label: "archived"},
+		{URL: "https://a.test/private", Domain: "a.test", UserID: 2},
+	}
+	for _, doc := range docs {
+		addUpdateTestDocument(t, idx, doc)
+		store.results = append(store.results, vectorstore.Result{DocID: doc.ID(), ChunkText: doc.URL, Similarity: 0.8})
+	}
+	store.results = append(store.results,
+		vectorstore.Result{DocID: "missing", ChunkText: "deleted document", Similarity: 1},
+		vectorstore.Result{DocID: docs[1].ID(), ChunkText: "best passage", Similarity: 0.95},
+	)
+	idx.embedder = vectorstore.NewEmbedder(&config.SemanticSearch{
+		EmbeddingEndpoint: server.URL, EmbeddingModel: "test", Dimensions: 2,
+	})
+	idx.vectorStore = store
+	for _, uid := range []uint{1, 0} {
+		t.Run(fmt.Sprintf("user=%d", uid), func(t *testing.T) {
+			q := &Query{Text: "privacy domain:(a.test OR b.test) -label:archived", SemanticEnabled: true}
+			q.ScopeToUser(uid)
+			res, err := idx.Search(q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			hits := res.SemanticHits
+			if uid == 1 {
+				if len(hits) == 0 || hits[0].DocID != docs[0].ID() || hits[0].Document != nil {
+					t.Fatalf("expected the keyword hit without a duplicate document, got %+v", hits)
+				}
+				hits = hits[1:]
+			}
+			if len(hits) != 1 || hits[0].DocID != docs[1].ID() || hits[0].Document == nil ||
+				hits[0].Document.URL != docs[1].URL || hits[0].MatchedChunk != "best passage" || hits[0].Similarity != 0.95 {
+				t.Errorf("expected only the allowed global document and its best passage, got %+v", hits)
+			}
+			if res.Total != uint64(len(res.Documents)+1) {
+				t.Errorf("total = %d, want one extra semantic document", res.Total)
+			}
+		})
+	}
+}
+
+func TestSemanticSearchKeepsTextConstraints(t *testing.T) {
+	var requests atomic.Int64
+	server := embeddingTestServer(t, &requests)
+	defer server.Close()
+	idx := newTestIndexer(t, testutil.Config(t))
+	defer idx.Close()
+	store := &snippetVectorStore{}
+	docs := []*document.Document{
+		{URL: "https://a.test/guide", Domain: "a.test", Title: "The solar guide", Language: "en", Added: 100},
+		{URL: "https://b.test/notes", Domain: "b.test", Title: "Solar notes", Language: "en", Added: 2000000000},
+		{URL: "https://c.test/info", Domain: "c.test", Title: "Wind power", Language: "en", Added: 2000000000},
+	}
+	for _, doc := range docs {
+		addUpdateTestDocument(t, idx, doc)
+		store.results = append(store.results, vectorstore.Result{DocID: doc.ID(), Similarity: 0.9})
+	}
+	idx.embedder = vectorstore.NewEmbedder(&config.SemanticSearch{
+		EmbeddingEndpoint: server.URL, EmbeddingModel: "test", Dimensions: 2,
+	})
+	idx.vectorStore = store
+	for _, tc := range []struct {
+		input string
+		want  []int
+	}{
+		{"energy title:the", []int{0}},
+		{"energy -the", []int{1, 2}},
+		{`energy "the solar"`, []int{0}},
+		{"energy sol* -notes", []int{0}},
+		{"energy (wind OR domain:b.test)", []int{1, 2}},
+		{"energy added:>=2025-01-01 -title:wind", []int{1}},
+		{"energy added:1970-01..1970-02", []int{0}},
+		{`energy language:en type:web url_re:"/guide$"`, []int{0}},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			res, err := idx.Search(&Query{Text: tc.input, SemanticEnabled: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got, want []string
+			for _, hit := range res.SemanticHits {
+				got = append(got, hit.DocID)
+			}
+			for _, n := range tc.want {
+				want = append(want, docs[n].ID())
+			}
+			if !slices.Equal(got, want) {
+				t.Errorf("semantic hits = %v, want %v", got, want)
+			}
+		})
 	}
 }
 
@@ -1401,10 +1595,11 @@ func BenchmarkPrioritySearch(b *testing.B) {
 							b.Run(fmt.Sprintf("rules=%d/%s", ruleCount, implementation), func(b *testing.B) {
 								b.ReportAllocs()
 								for b.Loop() {
-									base, err := (&Query{Text: tc.text}).create(tc.text)
+									plan, err := (&Query{Text: tc.text}).create(tc.text)
 									if err != nil {
 										b.Fatal(err)
 									}
+									base := plan.Keyword
 									switch implementation {
 									case "old":
 										boosted := query.NewBooleanQuery([]query.Query{base}, nil, nil)
@@ -1484,5 +1679,130 @@ func priorityBenchmarkIndexer(b *testing.B, count int) *Indexer {
 		b.Fatal(err)
 	}
 	b.Cleanup(idx.Close)
+	return idx
+}
+
+// benchmarkFieldAlias changes only the stored fields on Nogon's search request.
+type benchmarkFieldAlias struct {
+	bleve.IndexAlias
+	fields []string
+}
+
+func (a benchmarkFieldAlias) Search(req *bleve.SearchRequest) (*bleve.SearchResult, error) {
+	req.Fields = a.fields
+	return a.IndexAlias.Search(req)
+}
+
+func BenchmarkSearchStoredFields(b *testing.B) {
+	const documents = 256
+	for _, bodyKiB := range []int{2, 8, 64} {
+		b.Run(fmt.Sprintf("body=%dKiB", bodyKiB), func(b *testing.B) {
+			idx := storedFieldsBenchmarkIndexer(b, documents, bodyKiB*1024)
+			alias := idx.idx
+			// Precompute the field list so the measured difference is the cost of
+			// returning text. Metadata names can differ between indexes.
+			var fields []string
+			for _, index := range idx.indexes() {
+				names, err := index.Fields()
+				if err != nil {
+					b.Fatal(err)
+				}
+				fields = append(fields, names...)
+			}
+			slices.Sort(fields)
+			fields = slices.DeleteFunc(slices.Compact(fields), func(name string) bool { return name == "text" })
+			for _, highlight := range []string{"HTML", ""} {
+				q := Query{Text: "text:needle", Highlight: highlight, Limit: 100}
+				q.ScopeToUser(0)
+				search := func() (*Results, error) {
+					firstPage := q
+					return idx.Search(&firstPage)
+				}
+				idx.idx = alias
+				want, err := search()
+				if err != nil {
+					b.Fatal(err)
+				}
+				if want.Total != documents || len(want.Documents) != q.Limit || want.PageKey == "" {
+					b.Fatalf("unexpected result page: total=%d documents=%d cursor=%q", want.Total, len(want.Documents), want.PageKey)
+				}
+				for _, d := range want.Documents {
+					if d.Metadata["source"] != "notebook" || (highlight == "HTML" && !strings.Contains(d.Text, "<mark>needle</mark>")) {
+						b.Fatalf("missing metadata or snippet for %s", d.URL)
+					}
+				}
+				for _, tc := range []struct {
+					name   string
+					fields []string
+				}{{"all", allFields}, {"withoutText", fields}} {
+					b.Run(fmt.Sprintf("snippets=%t/%s", highlight != "", tc.name), func(b *testing.B) {
+						idx.idx = benchmarkFieldAlias{IndexAlias: alias, fields: tc.fields}
+						got, err := search()
+						if err != nil {
+							b.Fatal(err)
+						}
+						if !reflect.DeepEqual(got, want) {
+							b.Fatal("returned documents, snippets, metadata or pagination differ from ordinary search")
+						}
+						b.ReportAllocs()
+						for b.Loop() {
+							if _, err := search(); err != nil {
+								b.Fatal(err)
+							}
+						}
+					})
+				}
+			}
+		})
+	}
+}
+
+func storedFieldsBenchmarkIndexer(b *testing.B, documents, bodyBytes int) *Indexer {
+	b.Helper()
+	dir := b.TempDir()
+	writer, err := initializeIndexer(dir, indexOptions{}, "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(writer.Close)
+	const paragraph = "An archive of field notes describes mineral samples collected in the mountains. "
+	body := strings.Repeat(paragraph, bodyBytes/len(paragraph)+1)[:bodyBytes]
+	const marker = " needle "
+	body = body[:bodyBytes/2] + marker + body[bodyBytes/2+len(marker):]
+	for shard, language := range []string{"", "en"} {
+		index := writer.getOrCreate(language)
+		batch := index.NewBatch()
+		for n := shard; n < documents; n += 2 {
+			d := &document.Document{
+				URL:      fmt.Sprintf("https://example.org/notes/%03d", n),
+				Domain:   "example.org",
+				Title:    fmt.Sprintf("Field notes %d", n),
+				Text:     body,
+				Updated:  int64(n + 1),
+				Language: language,
+				Label:    "archive",
+				Metadata: map[string]any{"source": "notebook"},
+			}
+			if language == "en" {
+				d.Metadata["edition"] = "English"
+			}
+			if err := batch.Index(d.ID(), d); err != nil {
+				b.Fatal(err)
+			}
+		}
+		if err := index.Batch(batch); err != nil {
+			b.Fatal(err)
+		}
+	}
+	writer.Close()
+	idx, err := initializeIndexer(dir, indexOptions{}, "")
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(idx.Close)
+	idx.snippetStyles, err = snippetStyles(300)
+	if err != nil {
+		b.Fatal(err)
+	}
 	return idx
 }
